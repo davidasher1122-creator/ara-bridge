@@ -1,0 +1,66 @@
+#pragma once
+
+#include "PluginProcessor.h"
+#include "TransportBridge.h"
+
+#include <JuceHeader.h>
+#include <memory>
+
+namespace arabridge
+{
+
+class ARABridgeEditor final : public juce::AudioProcessorEditor,
+                              public juce::FileDragAndDropTarget,
+                              private juce::Timer
+{
+public:
+    explicit ARABridgeEditor (ARABridgeProcessor& processor);
+    ~ARABridgeEditor() override;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+    bool keyPressed (const juce::KeyPress& key) override;
+
+private:
+    void timerCallback() override;
+    void buildPluginButtons();
+    void selectPluginByIndex (int idx);
+    void scheduleRebuildHostedEditor (int delayMs = 60);
+    void rebuildHostedEditorNow();
+    void updateToolbarState();
+    void openAudioFileChooser();
+    void pollShiftWInbox();
+    void launchHelperApp();
+
+    ARABridgeProcessor& bridgeProcessor;
+
+    // Direct one-click ARA plugin buttons (zero ViewBridge PopupMenu issues!)
+    juce::OwnedArray<juce::TextButton> pluginButtons;
+
+    // Action buttons
+    juce::TextButton playPreviewButton { "Play" };
+    juce::TextButton loadFileButton { "Load..." };
+    juce::TextButton alignPlayheadButton { "@ Playhead" };
+    juce::TextButton captureButton { "Capture" };
+    juce::ToggleButton dryMonitorButton { "Dry" };
+    juce::TextButton clearButton { "Clear" };
+    juce::TextButton helperButton { "Start Helper" };
+    juce::Label statusLabel;
+
+    // Embedded VST3 plugin editor (Melodyne / RePitch / VocAlign)
+    std::unique_ptr<juce::AudioProcessorEditor> hostedEditor;
+    juce::String lastErrorText;
+    juce::int64 lastConsumedInboxSeq = 0;
+
+    // Async file chooser (must stay alive while open)
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
+    static constexpr int kToolbarHeight = 52;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ARABridgeEditor)
+};
+
+} // namespace arabridge

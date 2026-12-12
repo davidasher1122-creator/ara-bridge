@@ -1,0 +1,138 @@
+diff --git a/modules/juce_audio_processors_headless/format_types/juce_ARAHosting.h b/modules/juce_audio_processors_headless/format_types/juce_ARAHosting.h
+index 7528219..b33a9f4 100644
+--- a/modules/juce_audio_processors_headless/format_types/juce_ARAHosting.h
++++ b/modules/juce_audio_processors_headless/format_types/juce_ARAHosting.h
+@@ -710,6 +710,7 @@ public:
+         no binding to an ARAHostDocumentController.
+     */
+     bool isValid() const noexcept { return instance != nullptr; }
++    const ARA::ARAPlugInExtensionInstance* getRawInstance() const noexcept { return instance; }
+ 
+ private:
+     const ARA::ARAPlugInExtensionInstance* instance = nullptr;
+diff --git a/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h b/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
+index feeb930..f5702ad 100644
+--- a/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
++++ b/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
+@@ -211,6 +211,9 @@ static std::vector<PluginDescription> createPluginDescriptions (const File& plug
+         return factories;
+     }();
+ 
++    const auto numAudioEffects = std::count_if (info.classes.begin(), info.classes.end(),
++                                                [] (const auto& c) { return c.category == kVstAudioEffectClass; });
++
+     for (const auto& c : info.classes)
+     {
+         if (c.category != kVstAudioEffectClass)
+@@ -227,7 +230,8 @@ static std::vector<PluginDescription> createPluginDescriptions (const File& plug
+         description.pluginFormatName    = "VST3";
+         description.numInputChannels    = 0;
+         description.numOutputChannels   = 0;
+-        description.hasARAExtension     = araMainFactoryClassNames.find (description.name) != araMainFactoryClassNames.end();
++        description.hasARAExtension     = araMainFactoryClassNames.find (description.name) != araMainFactoryClassNames.end()
++                                          || (numAudioEffects == 1 && araMainFactoryClassNames.size() == 1);
+         description.version             = CharPointer_UTF8 (c.version.c_str());
+ 
+         const auto uid = VST3::UID::fromString (c.cid);
+@@ -1424,12 +1428,16 @@ static std::shared_ptr<const ARA::ARAFactory> getARAFactory ([[maybe_unused]] IP
+     std::shared_ptr<const ARA::ARAFactory> factory;
+ 
+    #if JUCE_INTERNAL_HAS_ARA
++    std::vector<PClassInfo> allARAFactories;
++
+     forEachARAFactory (pluginFactory,
+-                       [&pluginFactory, &pluginName, &factory] (const auto& pcClassInfo)
++                       [&pluginFactory, &pluginName, &factory, &allARAFactories] (const auto& pcClassInfo)
+                        {
++                           allARAFactories.push_back (pcClassInfo);
++
+                            if (compareWithString (pcClassInfo.name, pluginName) == 0)
+                            {
+-                               ARA::IMainFactory* source;
++                               ARA::IMainFactory* source = nullptr;
+                                if (pluginFactory->createInstance (pcClassInfo.cid, ARA::IMainFactory::iid, (void**) &source)
+                                    == kResultOk)
+                                {
+@@ -1442,6 +1450,20 @@ static std::shared_ptr<const ARA::ARAFactory> getARAFactory ([[maybe_unused]] IP
+ 
+                            return true;
+                        });
++
++    // Per ARAVST3.h: if a single-plugin VST3 bundle names its kARAMainFactoryClass differently
++    // from its filename/effect name (e.g. Synchro Arts RePitch / VocAlign 6 Pro), fall back to
++    // the sole ARA factory exported by the bundle.
++    if (factory == nullptr && allARAFactories.size() == 1)
++    {
++        ARA::IMainFactory* source = nullptr;
++        if (pluginFactory->createInstance (allARAFactories[0].cid, ARA::IMainFactory::iid, (void**) &source)
++            == kResultOk)
++        {
++            factory = getOrCreateARAFactory (source->getFactory(),
++                                             [source]() { source->release(); });
++        }
++    }
+    #endif
+ 
+     return factory;
+@@ -1460,10 +1482,12 @@ JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
+ static bool hasARAExtension (IPluginFactory* pluginFactory, const String& pluginClassName)
+ {
+     bool result = false;
++    int araFactoryCount = 0;
+ 
+     forEachARAFactory (pluginFactory,
+-                       [&pluginClassName, &result] (const auto& pcClassInfo)
++                       [&pluginClassName, &result, &araFactoryCount] (const auto& pcClassInfo)
+                        {
++                           ++araFactoryCount;
+                            if (compareWithString (pcClassInfo.name, pluginClassName) == 0)
+                            {
+                                result = true;
+@@ -1474,6 +1498,22 @@ static bool hasARAExtension (IPluginFactory* pluginFactory, const String& plugin
+                            return true;
+                        });
+ 
++    if (! result && araFactoryCount == 1 && pluginFactory != nullptr)
++    {
++        int audioEffectCount = 0;
++        const auto numClasses = pluginFactory->countClasses();
++        for (Steinberg::int32 i = 0; i < numClasses; ++i)
++        {
++            PClassInfo info;
++            pluginFactory->getClassInfo (i, &info);
++            if (std::strcmp (info.category, kVstAudioEffectClass) == 0)
++                ++audioEffectCount;
++        }
++
++        if (audioEffectCount == 1)
++            result = true;
++    }
++
+     return result;
+ }
+ 
+@@ -2243,7 +2283,23 @@ public:
+ 
+     void createARAFactoryAsync (std::function<void (ARAFactoryWrapper)> cb) const noexcept override
+     {
+-        cb (ARAFactoryWrapper { ::juce::getARAFactory (holder->module) });
++        auto factory = ::juce::getARAFactory (holder->module);
++
++        if (factory == nullptr && holder != nullptr && holder->component != nullptr)
++        {
++            VSTComSmartPtr<ARA::IPlugInEntryPoint> entryPoint;
++            if (entryPoint.loadFrom (holder->component.get()))
++            {
++                if (const auto* rawFactory = entryPoint->getFactory())
++                {
++                    auto* rawEntry = entryPoint.get();
++                    rawEntry->addRef();
++                    factory = getOrCreateARAFactory (rawFactory, [rawEntry]() { rawEntry->release(); });
++                }
++            }
++        }
++
++        cb (ARAFactoryWrapper { std::move (factory) });
+     }
+    #endif
+ 

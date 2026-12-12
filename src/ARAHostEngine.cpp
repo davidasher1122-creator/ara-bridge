@@ -1,0 +1,1761 @@
+#include "ARAHostEngine.h"
+#include "TransportBridge.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace arabridge
+{
+
+namespace
+{
+    juce::String makeUniquePersistentID (const juce::String& prefix)
+    {
+        return prefix + "_" + juce::Uuid().toString();
+    }
+}
+
+//==============================================================================
+// ARA Host Model Wrappers
+//==============================================================================
+
+class ARAHostEngine::BufferAudioSource
+{
+    auto buildProperties() const
+    {
+        auto props = juce::ARAHostModel::AudioSource::getEmptyProperties();
+        props.name = nameUtf8.c_str();
+        props.persistentID = persistentIdUtf8.c_str();
+        props.sampleCount = static_cast<ARA::ARASampleCount> (clip->buffer.getNumSamples());
+        props.sampleRate = clip->sampleRate;
+        props.channelCount = static_cast<ARA::ARAChannelCount> (clip->buffer.getNumChannels());
+        props.merits64BitSamples = ARA::kARAFalse;
+        return props;
+    }
+
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<BufferAudioSource*, ARA::ARAAudioSourceHostRef>;
+
+    BufferAudioSource (ARA::Host::DocumentController& dc, std::shared_ptr<AudioClipData> clipIn)
+        : clip (std::move (clipIn)),
+          nameUtf8 (clip->name.isNotEmpty() ? clip->name.toStdString() : "AudioSource"),
+          persistentIdUtf8 (clip->audioSourcePersistentID.isNotEmpty()
+                                ? clip->audioSourcePersistentID.toStdString()
+                                : makeUniquePersistentID ("src").toStdString()),
+          audioSource (Converter::toHostRef (this), dc, buildProperties())
+    {
+        audioSource.enableAudioSourceSamplesAccess (true);
+    }
+
+    ~BufferAudioSource()
+    {
+        audioSource.enableAudioSourceSamplesAccess (false);
+    }
+
+    bool readAudioSamples (float* const* buffers, int64_t startSample, int64_t numSamples) const noexcept
+    {
+        if (clip == nullptr || ! clip->isValid() || numSamples < 0)
+            return false;
+        if (numSamples == 0)
+            return true;
+
+        const int numChannels = clip->buffer.getNumChannels();
+        const int64_t totalSamples = clip->buffer.getNumSamples();
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            float* dst = buffers[ch];
+            if (dst == nullptr)
+                continue;
+
+            const float* src = clip->buffer.getReadPointer (ch);
+
+            // Fast path: completely inside bounds
+            if (startSample >= 0 && (startSample + numSamples) <= totalSamples)
+            {
+                std::memcpy (dst, src + startSample, static_cast<size_t> (numSamples) * sizeof (float));
+                continue;
+            }
+
+            // Boundary-safe path: zero out-of-range samples
+            std::memset (dst, 0, static_cast<size_t> (numSamples) * sizeof (float));
+
+            const int64_t validStart = std::max<int64_t> (0, startSample);
+            const int64_t validEnd = std::min<int64_t> (totalSamples, startSample + numSamples);
+
+            if (validEnd > validStart)
+            {
+                const int64_t dstOffset = validStart - startSample;
+                const int64_t copyCount = validEnd - validStart;
+                std::memcpy (dst + dstOffset, src + validStart, static_cast<size_t> (copyCount) * sizeof (float));
+            }
+        }
+
+        return true;
+    }
+
+    bool readAudioSamples (double* const* buffers, int64_t startSample, int64_t numSamples) const noexcept
+    {
+        if (clip == nullptr || ! clip->isValid() || numSamples < 0)
+            return false;
+        if (numSamples == 0)
+            return true;
+
+        const int numChannels = clip->buffer.getNumChannels();
+        const int64_t totalSamples = clip->buffer.getNumSamples();
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            double* dst = buffers[ch];
+            if (dst == nullptr)
+                continue;
+
+            const float* src = clip->buffer.getReadPointer (ch);
+
+            for (int64_t i = 0; i < numSamples; ++i)
+            {
+                const int64_t pos = startSample + i;
+                dst[i] = (pos >= 0 && pos < totalSamples) ? static_cast<double> (src[pos]) : 0.0;
+            }
+        }
+
+        return true;
+    }
+
+    const AudioClipData& getClip() const noexcept { return *clip; }
+    auto getPluginRef() const noexcept { return audioSource.getPluginRef(); }
+    auto& getSource() noexcept { return audioSource; }
+
+private:
+    std::shared_ptr<AudioClipData> clip;
+    std::string nameUtf8;
+    std::string persistentIdUtf8;
+    juce::ARAHostModel::AudioSource audioSource;
+};
+
+//==============================================================================
+class ARAHostEngine::MusicalContextObj
+{
+    auto buildProperties() const
+    {
+        auto props = juce::ARAHostModel::MusicalContext::getEmptyProperties();
+        props.name = "MusicalContext";
+        props.orderIndex = 0;
+        props.color = nullptr;
+        return props;
+    }
+
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<MusicalContextObj*, ARA::ARAMusicalContextHostRef>;
+
+    explicit MusicalContextObj (ARA::Host::DocumentController& dc)
+        : context (Converter::toHostRef (this), dc, buildProperties())
+    {
+    }
+
+    auto getPluginRef() const noexcept { return context.getPluginRef(); }
+
+private:
+    juce::ARAHostModel::MusicalContext context;
+};
+
+//==============================================================================
+class ARAHostEngine::RegionSequenceObj
+{
+    auto buildProperties() const
+    {
+        auto props = juce::ARAHostModel::RegionSequence::getEmptyProperties();
+        props.name = nameUtf8.c_str();
+        props.orderIndex = 0;
+        props.musicalContextRef = musicalContext.getPluginRef();
+        props.color = nullptr;
+        return props;
+    }
+
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<RegionSequenceObj*, ARA::ARARegionSequenceHostRef>;
+
+    RegionSequenceObj (ARA::Host::DocumentController& dc, MusicalContextObj& ctx, juce::String nameIn)
+        : musicalContext (ctx),
+          nameUtf8 (nameIn.isNotEmpty() ? nameIn.toStdString() : "Track 1"),
+          sequence (Converter::toHostRef (this), dc, buildProperties())
+    {
+    }
+
+    auto& getMusicalContext() const noexcept { return musicalContext; }
+    auto getPluginRef() const noexcept { return sequence.getPluginRef(); }
+
+private:
+    MusicalContextObj& musicalContext;
+    std::string nameUtf8;
+    juce::ARAHostModel::RegionSequence sequence;
+};
+
+//==============================================================================
+class ARAHostEngine::AudioModificationObj
+{
+    auto buildProperties() const
+    {
+        auto props = juce::ARAHostModel::AudioModification::getEmptyProperties();
+        props.name = nameUtf8.c_str();
+        props.persistentID = persistentIdUtf8.c_str();
+        return props;
+    }
+
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<AudioModificationObj*, ARA::ARAAudioModificationHostRef>;
+
+    AudioModificationObj (ARA::Host::DocumentController& dc, BufferAudioSource& src)
+        : nameUtf8 ((src.getClip().name + " Mod").toStdString()),
+          persistentIdUtf8 (src.getClip().audioModificationPersistentID.isNotEmpty()
+                                ? src.getClip().audioModificationPersistentID.toStdString()
+                                : makeUniquePersistentID ("mod").toStdString()),
+          modification (Converter::toHostRef (this), dc, src.getSource(), buildProperties())
+    {
+    }
+
+    auto& getModification() noexcept { return modification; }
+
+private:
+    std::string nameUtf8;
+    std::string persistentIdUtf8;
+    juce::ARAHostModel::AudioModification modification;
+};
+
+//==============================================================================
+class ARAHostEngine::PlaybackRegionObj
+{
+    auto buildProperties() const
+    {
+        auto props = juce::ARAHostModel::PlaybackRegion::getEmptyProperties();
+        props.transformationFlags = ARA::kARAPlaybackTransformationNoChanges;
+        props.startInModificationTime = 0.0;
+        props.durationInModificationTime = source.getClip().getDurationSeconds();
+        props.startInPlaybackTime = source.getClip().startInPlaybackTime;
+        props.durationInPlaybackTime = props.durationInModificationTime;
+        props.musicalContextRef = sequence.getMusicalContext().getPluginRef();
+        props.regionSequenceRef = sequence.getPluginRef();
+        props.name = nameUtf8.c_str();
+        props.color = nullptr;
+        return props;
+    }
+
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<PlaybackRegionObj*, ARA::ARAPlaybackRegionHostRef>;
+
+    PlaybackRegionObj (ARA::Host::DocumentController& dc,
+                       RegionSequenceObj& seq,
+                       AudioModificationObj& mod,
+                       BufferAudioSource& src)
+        : sequence (seq),
+          source (src),
+          nameUtf8 (src.getClip().name.isNotEmpty() ? src.getClip().name.toStdString() : "Region"),
+          region (Converter::toHostRef (this), dc, mod.getModification(), buildProperties())
+    {
+    }
+
+    auto& getPlaybackRegion() noexcept { return region; }
+
+    void updateStartInPlaybackTime (ARA::Host::DocumentController& dc, double newStartSec)
+    {
+        auto props = buildProperties();
+        props.startInPlaybackTime = std::max (0.0, newStartSec);
+        dc.updatePlaybackRegionProperties (region.getPluginRef(), &props);
+    }
+
+private:
+    RegionSequenceObj& sequence;
+    BufferAudioSource& source;
+    std::string nameUtf8;
+    juce::ARAHostModel::PlaybackRegion region;
+};
+
+//==============================================================================
+// ARA Host Controller Interfaces
+//==============================================================================
+
+class ARAHostEngine::AudioAccessController final : public ARA::Host::AudioAccessControllerInterface
+{
+public:
+    ARA::ARAAudioReaderHostRef createAudioReaderForSource (ARA::ARAAudioSourceHostRef audioSourceHostRef,
+                                                           bool use64BitSamples) noexcept override
+    {
+        auto reader = std::make_unique<AudioReader> (audioSourceHostRef, use64BitSamples);
+        auto* rawPtr = reader.get();
+        auto hostRef = Converter::toHostRef (rawPtr);
+
+        const std::lock_guard<std::mutex> lock (readersMutex);
+        audioReaders.emplace (rawPtr, std::move (reader));
+        return hostRef;
+    }
+
+    bool readAudioSamples (ARA::ARAAudioReaderHostRef readerRef,
+                           ARA::ARASamplePosition samplePosition,
+                           ARA::ARASampleCount samplesPerChannel,
+                           void* const* buffers) noexcept override
+    {
+        auto* reader = Converter::fromHostRef (readerRef);
+        if (reader == nullptr)
+            return false;
+
+        auto* audioSource = BufferAudioSource::Converter::fromHostRef (reader->sourceHostRef);
+        if (audioSource == nullptr)
+            return false;
+
+        if (reader->use64Bit)
+            return audioSource->readAudioSamples (reinterpret_cast<double* const*> (buffers),
+                                                  samplePosition,
+                                                  samplesPerChannel);
+
+        return audioSource->readAudioSamples (reinterpret_cast<float* const*> (buffers),
+                                              samplePosition,
+                                              samplesPerChannel);
+    }
+
+    void destroyAudioReader (ARA::ARAAudioReaderHostRef readerRef) noexcept override
+    {
+        auto* reader = Converter::fromHostRef (readerRef);
+        const std::lock_guard<std::mutex> lock (readersMutex);
+        audioReaders.erase (reader);
+    }
+
+private:
+    struct AudioReader
+    {
+        AudioReader (ARA::ARAAudioSourceHostRef src, bool is64)
+            : sourceHostRef (src), use64Bit (is64)
+        {
+        }
+
+        ARA::ARAAudioSourceHostRef sourceHostRef;
+        bool use64Bit;
+    };
+
+    using Converter = juce::ARAHostModel::ConversionFunctions<AudioReader*, ARA::ARAAudioReaderHostRef>;
+
+    std::mutex readersMutex;
+    std::map<AudioReader*, std::unique_ptr<AudioReader>> audioReaders;
+};
+
+//==============================================================================
+class ARAHostEngine::ArchivingController final : public ARA::Host::ArchivingControllerInterface
+{
+public:
+    struct ReaderContext
+    {
+        const juce::MemoryBlock* data = nullptr;
+        std::string documentArchiveID;
+    };
+
+    using ReaderConverter = juce::ARAHostModel::ConversionFunctions<ReaderContext*, ARA::ARAArchiveReaderHostRef>;
+    using WriterConverter = juce::ARAHostModel::ConversionFunctions<juce::MemoryBlock*, ARA::ARAArchiveWriterHostRef>;
+
+    ARA::ARASize getArchiveSize (ARA::ARAArchiveReaderHostRef archiveReaderHostRef) noexcept override
+    {
+        auto* ctx = ReaderConverter::fromHostRef (archiveReaderHostRef);
+        return (ctx != nullptr && ctx->data != nullptr) ? static_cast<ARA::ARASize> (ctx->data->getSize()) : 0;
+    }
+
+    bool readBytesFromArchive (ARA::ARAArchiveReaderHostRef archiveReaderHostRef,
+                               ARA::ARASize position,
+                               ARA::ARASize length,
+                               ARA::ARAByte* buffer) noexcept override
+    {
+        auto* ctx = ReaderConverter::fromHostRef (archiveReaderHostRef);
+        if (ctx == nullptr || ctx->data == nullptr)
+            return false;
+
+        if (position + length <= ctx->data->getSize())
+        {
+            std::memcpy (buffer, juce::addBytesToPointer (ctx->data->getData(), position), length);
+            return true;
+        }
+
+        return false;
+    }
+
+    bool writeBytesToArchive (ARA::ARAArchiveWriterHostRef archiveWriterHostRef,
+                              ARA::ARASize position,
+                              ARA::ARASize length,
+                              const ARA::ARAByte* buffer) noexcept override
+    {
+        auto* block = WriterConverter::fromHostRef (archiveWriterHostRef);
+        if (block == nullptr)
+            return false;
+
+        if (length == 0)
+            return true;
+
+        const size_t requiredSize = static_cast<size_t> (position) + static_cast<size_t> (length);
+        if (requiredSize > block->getSize())
+            block->setSize (requiredSize, true); // zero-fills any skipped gap per ARA2 spec
+
+        block->copyFrom (buffer, static_cast<int> (position), static_cast<size_t> (length));
+        return true;
+    }
+
+    void notifyDocumentArchivingProgress (float) noexcept override {}
+    void notifyDocumentUnarchivingProgress (float) noexcept override {}
+
+    ARA::ARAPersistentID getDocumentArchiveID (ARA::ARAArchiveReaderHostRef archiveReaderHostRef) noexcept override
+    {
+        auto* ctx = ReaderConverter::fromHostRef (archiveReaderHostRef);
+        if (ctx != nullptr && ! ctx->documentArchiveID.empty())
+            return ctx->documentArchiveID.c_str();
+
+        return nullptr;
+    }
+};
+
+//==============================================================================
+class ARAHostEngine::ContentAccessController final : public ARA::Host::ContentAccessControllerInterface
+{
+public:
+    using Converter = juce::ARAHostModel::ConversionFunctions<ARA::ARAContentType, ARA::ARAContentReaderHostRef>;
+
+    void setTempoAndSignature (double newBpm, int newNum, int newDen) noexcept
+    {
+        bpm.store (newBpm > 1.0 ? newBpm : 120.0);
+        timeSigNum.store (newNum > 0 ? newNum : 4);
+        timeSigDen.store (newDen > 0 ? newDen : 4);
+    }
+
+    bool isMusicalContextContentAvailable (ARA::ARAMusicalContextHostRef, ARA::ARAContentType type) noexcept override
+    {
+        return type == ARA::kARAContentTypeTempoEntries || type == ARA::kARAContentTypeBarSignatures;
+    }
+
+    ARA::ARAContentGrade getMusicalContextContentGrade (ARA::ARAMusicalContextHostRef, ARA::ARAContentType) noexcept override
+    {
+        return ARA::kARAContentGradeAdjusted;
+    }
+
+    ARA::ARAContentReaderHostRef createMusicalContextContentReader (ARA::ARAMusicalContextHostRef,
+                                                                    ARA::ARAContentType type,
+                                                                    const ARA::ARAContentTimeRange*) noexcept override
+    {
+        return Converter::toHostRef (type);
+    }
+
+    bool isAudioSourceContentAvailable (ARA::ARAAudioSourceHostRef, ARA::ARAContentType) noexcept override
+    {
+        return false;
+    }
+
+    ARA::ARAContentGrade getAudioSourceContentGrade (ARA::ARAAudioSourceHostRef, ARA::ARAContentType) noexcept override
+    {
+        return ARA::kARAContentGradeInitial;
+    }
+
+    ARA::ARAContentReaderHostRef createAudioSourceContentReader (ARA::ARAAudioSourceHostRef,
+                                                                 ARA::ARAContentType,
+                                                                 const ARA::ARAContentTimeRange*) noexcept override
+    {
+        return nullptr;
+    }
+
+    ARA::ARAInt32 getContentReaderEventCount (ARA::ARAContentReaderHostRef contentReaderHostRef) noexcept override
+    {
+        const auto type = Converter::fromHostRef (contentReaderHostRef);
+        if (type == ARA::kARAContentTypeTempoEntries || type == ARA::kARAContentTypeBarSignatures)
+            return 2;
+
+        return 0;
+    }
+
+    const void* getContentReaderDataForEvent (ARA::ARAContentReaderHostRef contentReaderHostRef,
+                                              ARA::ARAInt32 eventIndex) noexcept override
+    {
+        static thread_local ARA::ARAContentTempoEntry tempoEntry {};
+        static thread_local ARA::ARAContentBarSignature barSignature {};
+
+        const auto type = Converter::fromHostRef (contentReaderHostRef);
+        const double curBpm = bpm.load();
+
+        if (type == ARA::kARAContentTypeTempoEntries)
+        {
+            if (eventIndex == 0)
+            {
+                tempoEntry.timePosition = 0.0;
+                tempoEntry.quarterPosition = 0.0;
+            }
+            else
+            {
+                // 4 quarter notes at curBpm
+                tempoEntry.timePosition = (60.0 / curBpm) * 4.0;
+                tempoEntry.quarterPosition = 4.0;
+            }
+            return &tempoEntry;
+        }
+
+        if (type == ARA::kARAContentTypeBarSignatures)
+        {
+            barSignature.numerator = timeSigNum.load();
+            barSignature.denominator = timeSigDen.load();
+            barSignature.position = (eventIndex == 0) ? 0.0 : 4.0 * (static_cast<double> (barSignature.numerator) / static_cast<double> (barSignature.denominator));
+            return &barSignature;
+        }
+
+        return nullptr;
+    }
+
+    void destroyContentReader (ARA::ARAContentReaderHostRef) noexcept override {}
+
+private:
+    std::atomic<double> bpm { 120.0 };
+    std::atomic<int> timeSigNum { 4 };
+    std::atomic<int> timeSigDen { 4 };
+};
+
+//==============================================================================
+class ARAHostEngine::ModelUpdateController final : public ARA::Host::ModelUpdateControllerInterface
+{
+public:
+    explicit ModelUpdateController (std::atomic<float>& progressRef)
+        : progress (progressRef)
+    {
+    }
+
+    void notifyAudioSourceAnalysisProgress (ARA::ARAAudioSourceHostRef,
+                                            ARA::ARAAnalysisProgressState state,
+                                            float value) noexcept override
+    {
+        if (state == ARA::kARAAnalysisProgressCompleted)
+            progress.store (1.0f);
+        else
+            progress.store (juce::jlimit (0.0f, 1.0f, value));
+    }
+
+    void notifyAudioSourceContentChanged (ARA::ARAAudioSourceHostRef,
+                                          const ARA::ARAContentTimeRange*,
+                                          ARA::ContentUpdateScopes) noexcept override {}
+
+    void notifyAudioModificationContentChanged (ARA::ARAAudioModificationHostRef,
+                                                const ARA::ARAContentTimeRange*,
+                                                ARA::ContentUpdateScopes) noexcept override {}
+
+    void notifyPlaybackRegionContentChanged (ARA::ARAPlaybackRegionHostRef,
+                                             const ARA::ARAContentTimeRange*,
+                                             ARA::ContentUpdateScopes) noexcept override {}
+
+private:
+    std::atomic<float>& progress;
+};
+
+//==============================================================================
+class ARAHostEngine::PlaybackController final : public ARA::Host::PlaybackControllerInterface
+{
+public:
+    explicit PlaybackController (ARAHostEngine& eng) : engine (eng) {}
+
+    void requestStartPlayback() noexcept override
+    {
+        if (engine.helperAliveCached.load())
+        {
+            if (engine.previewCycleEnabled.load() && engine.previewCycleDurationSec.load() > 0.1)
+            {
+                const double cStart = engine.previewCycleStartSec.load();
+                const double cEnd = cStart + engine.previewCycleDurationSec.load();
+                const double cur = engine.getPreviewPositionSeconds();
+                if (cur < cStart - 0.05 || cur >= cEnd - 0.05)
+                    sendDebouncedLocate (cStart, true);
+            }
+            udpSender.sendPlay();
+        }
+        else
+        {
+            engine.previewPlaying.store (true);
+        }
+    }
+
+    void requestStopPlayback() noexcept override
+    {
+        engine.previewPlaying.store (false);
+        if (engine.helperAliveCached.load())
+            udpSender.sendStop();
+    }
+
+    void requestSetPlaybackPosition (ARA::ARATimePosition timePosition) noexcept override
+    {
+        const double sec = std::max (0.0, timePosition);
+        engine.setPreviewPositionSeconds (sec);
+        engine.syncStoppedPlayHeadImmediate();
+        if (engine.helperAliveCached.load())
+            sendDebouncedLocate (sec, false);
+    }
+
+    void requestSetCycleRange (ARA::ARATimePosition startTime, ARA::ARATimeDuration duration) noexcept override
+    {
+        engine.previewCycleStartSec.store (std::max (0.0, startTime));
+        engine.previewCycleDurationSec.store (std::max (0.0, duration));
+        engine.syncStoppedPlayHeadImmediate();
+    }
+
+    void requestEnableCycle (bool enable) noexcept override
+    {
+        engine.previewCycleEnabled.store (enable);
+        engine.syncStoppedPlayHeadImmediate();
+    }
+
+private:
+    void sendDebouncedLocate (double sec, bool force) noexcept
+    {
+        const auto now = juce::Time::currentTimeMillis();
+        if (! force && std::abs (sec - engine.lastLocateSentSec) < 0.003 && (now - engine.lastLocateSentMs) < 100)
+            return;
+
+        engine.lastLocateSentSec = sec;
+        engine.lastLocateSentMs = now;
+        udpSender.sendLocate (sec);
+    }
+
+    ARAHostEngine& engine;
+    ipc::HelperUdpSender udpSender;
+};
+
+//==============================================================================
+struct ARAHostEngine::ARADocumentContext
+{
+    ARADocumentContext (ARA::Host::DocumentController& dc, std::shared_ptr<AudioClipData> clipIn)
+        : clip (std::move (clipIn)),
+          musicalContext (dc),
+          regionSequence (dc, musicalContext, clip->name.isNotEmpty() ? clip->name : "Vocal"),
+          audioSource (dc, clip),
+          audioModification (dc, audioSource),
+          playbackRegion (dc, regionSequence, audioModification, audioSource)
+    {
+    }
+
+    std::shared_ptr<AudioClipData> clip;
+
+    // Order is critical: destroyed in reverse (playbackRegion -> audioModification -> audioSource -> regionSequence -> musicalContext)
+    MusicalContextObj musicalContext;
+    RegionSequenceObj regionSequence;
+    BufferAudioSource audioSource;
+    AudioModificationObj audioModification;
+    PlaybackRegionObj playbackRegion;
+};
+
+//==============================================================================
+class ARAHostEngine::ScopedPluginDeactivator
+{
+public:
+    explicit ScopedPluginDeactivator (ARAHostEngine& eng) : engine (eng)
+    {
+        if (engine.innerPlugin != nullptr && engine.prepareParams.prepared)
+            engine.innerPlugin->releaseResources();
+    }
+
+    ~ScopedPluginDeactivator()
+    {
+        if (engine.innerPlugin != nullptr && engine.prepareParams.prepared)
+        {
+            engine.innerPlugin->setRateAndBufferSizeDetails (engine.prepareParams.sampleRate,
+                                                             engine.prepareParams.blockSize);
+            engine.innerPlugin->prepareToPlay (engine.prepareParams.sampleRate,
+                                               engine.prepareParams.blockSize);
+        }
+    }
+
+private:
+    ARAHostEngine& engine;
+};
+
+//==============================================================================
+// ARAHostEngine Implementation
+//==============================================================================
+
+ARAHostEngine::ARAHostEngine() = default;
+
+ARAHostEngine::~ARAHostEngine()
+{
+    unloadPlugin();
+}
+
+juce::Array<juce::PluginDescription> ARAHostEngine::scanVST3Bundle (const juce::File& vst3Bundle)
+{
+    juce::Array<juce::PluginDescription> results;
+    if (! vst3Bundle.exists())
+        return results;
+
+    juce::VST3PluginFormat format;
+    juce::OwnedArray<juce::PluginDescription> found;
+    format.findAllTypesForFile (found, vst3Bundle.getFullPathName());
+
+    for (auto* desc : found)
+    {
+        if (desc != nullptr)
+            results.add (*desc);
+    }
+
+    return results;
+}
+
+juce::Array<juce::PluginDescription> ARAHostEngine::scanKnownARAPlugins()
+{
+    juce::Array<juce::PluginDescription> results;
+
+    const juce::StringArray searchDirs {
+        "/Library/Audio/Plug-Ins/VST3",
+        juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+            .getChildFile ("Library/Audio/Plug-Ins/VST3")
+            .getFullPathName()
+    };
+
+    // Fast targeted filter for known ARA2 plugins so we don't scan 300 unrelated VST3s on startup
+    const juce::StringArray knownKeywords {
+        "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
+        "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
+        " ara", "_ara", "-ara"
+    };
+
+    for (const auto& dirPath : searchDirs)
+    {
+        juce::File dir (dirPath);
+        if (! dir.isDirectory())
+            continue;
+
+        for (const auto& entry : juce::RangedDirectoryIterator (dir, false, "*.vst3", juce::File::findDirectories))
+        {
+            const auto bundle = entry.getFile();
+            const auto lowerName = bundle.getFileName().toLowerCase();
+
+            bool matches = false;
+            for (const auto& kw : knownKeywords)
+            {
+                if (lowerName.contains (kw))
+                {
+                    matches = true;
+                    break;
+                }
+            }
+
+            if (matches)
+            {
+                auto found = scanVST3Bundle (bundle);
+                for (const auto& d : found)
+                {
+                    // Skip known non-ARA editions (e.g. Auto-Tune Access) unless they explicitly report ARA
+                    if (! d.hasARAExtension && d.name.toLowerCase().contains ("access"))
+                        continue;
+                    results.add (d);
+                }
+            }
+        }
+    }
+
+    return results;
+}
+
+std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& file,
+                                                             double startInPlaybackTime,
+                                                             juce::String& errorOut)
+{
+    if (! file.existsAsFile())
+    {
+        errorOut = "Audio file does not exist: " + file.getFullPathName();
+        return nullptr;
+    }
+
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
+
+    std::unique_ptr<juce::AudioFormatReader> reader (formatManager.createReaderFor (file));
+    if (reader == nullptr)
+    {
+        errorOut = "Unsupported audio format: " + file.getFileName();
+        return nullptr;
+    }
+
+    if (reader->lengthInSamples <= 0 || reader->numChannels == 0)
+    {
+        errorOut = "Audio file is empty: " + file.getFileName();
+        return nullptr;
+    }
+
+    // Cap at 30 minutes at 96kHz to prevent accidental runaway allocations
+    const int64_t maxSamples = 96000LL * 60LL * 30LL;
+    const int numSamples = static_cast<int> (std::min<int64_t> (reader->lengthInSamples, maxSamples));
+    const int numChannels = static_cast<int> (reader->numChannels);
+
+    auto clip = std::make_shared<AudioClipData>();
+    clip->buffer.setSize (numChannels, numSamples);
+    if (! reader->read (&clip->buffer, 0, numSamples, 0, true, true))
+    {
+        errorOut = "Failed reading samples from: " + file.getFileName();
+        return nullptr;
+    }
+
+    clip->sampleRate = reader->sampleRate;
+    clip->startInPlaybackTime = startInPlaybackTime;
+    clip->name = file.getFileNameWithoutExtension();
+    clip->sourceFilePath = file.getFullPathName();
+    clip->audioSourcePersistentID = makeUniquePersistentID ("src");
+    clip->audioModificationPersistentID = makeUniquePersistentID ("mod");
+
+    // Check if BWF TimeReference metadata is present (Logic writes this on recorded WAV/CAF files)
+    if (startInPlaybackTime == 0.0 && reader->metadataValues.containsKey ("timeReference"))
+    {
+        const auto timeRefSamples = reader->metadataValues.getValue ("timeReference", "0").getLargeIntValue();
+        if (timeRefSamples > 0 && clip->sampleRate > 0.0)
+        {
+            double seconds = static_cast<double> (timeRefSamples) / clip->sampleRate;
+            // Logic Pro's default Bar 1 SMPTE origin is 01:00:00:00 (3600 seconds)
+            if (seconds >= 3600.0 && seconds < 7200.0)
+                seconds -= 3600.0;
+            if (seconds >= 0.0 && seconds < 3600.0)
+                clip->startInPlaybackTime = seconds;
+        }
+    }
+
+    return clip;
+}
+
+void ARAHostEngine::configureInnerBusLayoutLocked (int numIn, int numOut)
+{
+    if (innerPlugin == nullptr)
+        return;
+
+    auto layout = innerPlugin->getBusesLayout();
+    const auto inSet = (numIn == 1) ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo();
+    const auto outSet = (numOut == 1) ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo();
+
+    if (layout.inputBuses.size() > 0)
+        layout.inputBuses.getReference (0) = inSet;
+    if (layout.outputBuses.size() > 0)
+        layout.outputBuses.getReference (0) = outSet;
+
+    if (innerPlugin->checkBusesLayoutSupported (layout))
+    {
+        innerPlugin->setBusesLayout (layout);
+    }
+    else
+    {
+        // Fallback: stereo in / stereo out
+        if (layout.inputBuses.size() > 0)
+            layout.inputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+        if (layout.outputBuses.size() > 0)
+            layout.outputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+
+        if (innerPlugin->checkBusesLayoutSupported (layout))
+            innerPlugin->setBusesLayout (layout);
+    }
+}
+
+bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
+                                double sampleRate,
+                                int blockSize,
+                                int numInputChannels,
+                                int numOutputChannels,
+                                juce::String& errorMessage)
+{
+    unloadPlugin();
+
+    // Instantiate VST3 plugin OUTSIDE audioProcessLock so Logic's audio thread never stalls ("Disk Too Slow")!
+    auto instance = vst3Format.createInstanceFromDescription (description, sampleRate, blockSize, errorMessage);
+    if (instance == nullptr)
+    {
+        const std::lock_guard<std::mutex> lock (configMutex);
+        if (errorMessage.isEmpty())
+            errorMessage = "Failed to instantiate VST3: " + description.name;
+        statusText = errorMessage;
+        return false;
+    }
+
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    playHead.setFallbackSampleRate (sampleRate);
+    instance->setPlayHead (&playHead);
+
+    prepareParams.sampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+    prepareParams.blockSize = blockSize > 0 ? blockSize : 512;
+    prepareParams.numInputs = std::max (1, numInputChannels);
+    prepareParams.numOutputs = std::max (1, numOutputChannels);
+
+    innerPlugin = std::move (instance);
+
+    // Acquire ARAFactory and bind BEFORE any setBusArrangements / setActive / GUI calls (per ARAVST3.h)
+    juce::ARAFactoryWrapper acquiredFactory;
+    bool callbackInvoked = false;
+    juce::createARAFactoryAsync (*innerPlugin, [&] (juce::ARAFactoryWrapper factory)
+    {
+        acquiredFactory = std::move (factory);
+        callbackInvoked = true;
+    });
+
+    if (! callbackInvoked || acquiredFactory.get() == nullptr)
+    {
+        errorMessage = "Could not obtain ARA2 factory from " + description.name;
+        innerPlugin.reset();
+        statusText = errorMessage;
+        return false;
+    }
+
+    if (acquiredFactory.get()->documentArchiveID != nullptr)
+        documentArchiveID = juce::String::fromUTF8 (acquiredFactory.get()->documentArchiveID);
+    else
+        documentArchiveID.clear();
+
+    auto audioAccess = std::make_unique<AudioAccessController>();
+    auto archiving = std::make_unique<ArchivingController>();
+    auto contentAccess = std::make_unique<ContentAccessController>();
+    auto modelUpdate = std::make_unique<ModelUpdateController> (analysisProgress);
+    auto playbackCtrl = std::make_unique<PlaybackController> (*this);
+
+    contentAccess->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
+    contentAccessControllerPtr = contentAccess.get();
+    modelUpdateControllerPtr = modelUpdate.get();
+
+    documentController = juce::ARAHostDocumentController::create (std::move (acquiredFactory),
+                                                                  "ARABridgeDocument",
+                                                                  std::move (audioAccess),
+                                                                  std::move (archiving),
+                                                                  std::move (contentAccess),
+                                                                  std::move (modelUpdate),
+                                                                  std::move (playbackCtrl));
+
+    if (documentController == nullptr)
+    {
+        errorMessage = "Failed to create ARAHostDocumentController for " + description.name;
+        contentAccessControllerPtr = nullptr;
+        modelUpdateControllerPtr = nullptr;
+        innerPlugin.reset();
+        statusText = errorMessage;
+        return false;
+    }
+
+    const ARA::ARAPlugInInstanceRoleFlags allRoles =
+        ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole;
+
+    const auto extInstance = documentController->bindDocumentToPluginInstance (*innerPlugin, allRoles, allRoles);
+    if (! extInstance.isValid())
+    {
+        errorMessage = "Failed to bind ARA document to " + description.name;
+        innerPlugin.reset();
+        documentController.reset();
+        contentAccessControllerPtr = nullptr;
+        modelUpdateControllerPtr = nullptr;
+        statusText = errorMessage;
+        return false;
+    }
+
+    rawExtensionInstance = extInstance.getRawInstance();
+    playbackRenderer = extInstance.getPlaybackRendererInterface();
+    editorRenderer = extInstance.getEditorRendererInterface();
+
+    // Configure buses and prepare AFTER ARA binding is complete!
+    configureInnerBusLayoutLocked (prepareParams.numInputs, prepareParams.numOutputs);
+    innerPlugin->setRateAndBufferSizeDetails (prepareParams.sampleRate, prepareParams.blockSize);
+    innerPlugin->prepareToPlay (prepareParams.sampleRate, prepareParams.blockSize);
+    prepareParams.prepared = true;
+
+    const int scratchCh = std::max (2, std::max (innerPlugin->getTotalNumInputChannels(),
+                                                 innerPlugin->getTotalNumOutputChannels()));
+    channelAdaptBuffer.setSize (scratchCh, std::max (4096, prepareParams.blockSize * 2), false, true, false);
+    idlePumpBuffer.setSize (scratchCh, 64, false, true, false);
+    helperAliveCached.store (ipc::isHelperAlive());
+
+    loadedDescription = description;
+    araBound.store (true);
+    statusText = "ARA2 Active: " + description.name;
+
+    // If a clip was already loaded before switching plugins, attach it now
+    if (currentClip != nullptr && currentClip->isValid())
+        rebuildContextLocked (currentClip, nullptr, {});
+
+    return true;
+}
+
+void ARAHostEngine::notifyEditorViewSelectionLocked()
+{
+    // Never notify selection when no audio context exists (Melodyne crashes on empty-doc notifySelection!)
+    if (araContext == nullptr || araContext->clip == nullptr || ! araContext->clip->isValid())
+        return;
+
+    if (rawExtensionInstance == nullptr || rawExtensionInstance->editorViewRef == nullptr
+        || rawExtensionInstance->editorViewInterface == nullptr)
+        return;
+
+    auto* viewIface = rawExtensionInstance->editorViewInterface;
+    auto viewRef = rawExtensionInstance->editorViewRef;
+
+    if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifyHideRegionSequences)
+        && viewIface->notifyHideRegionSequences != nullptr)
+    {
+        viewIface->notifyHideRegionSequences (viewRef, 0, nullptr);
+    }
+
+    if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifySelection)
+        && viewIface->notifySelection != nullptr)
+    {
+        const ARA::ARAPlaybackRegionRef regionRef = araContext->playbackRegion.getPlaybackRegion().getPluginRef();
+        const ARA::ARARegionSequenceRef seqRef = araContext->regionSequence.getPluginRef();
+        const ARA::ARAContentTimeRange timeRange { araContext->clip->startInPlaybackTime,
+                                                   araContext->clip->getDurationSeconds() };
+
+        ARA::ARAViewSelection selection {};
+        selection.structSize = ARA::kARAViewSelectionMinSize;
+        selection.playbackRegionRefsCount = 1;
+        selection.playbackRegionRefs = &regionRef;
+        selection.regionSequenceRefsCount = 1;
+        selection.regionSequenceRefs = &seqRef;
+        selection.timeRange = &timeRange;
+
+        viewIface->notifySelection (viewRef, &selection);
+    }
+}
+
+void ARAHostEngine::detachAndDestroyContextLocked()
+{
+    hasActiveAudio.store (false);
+
+    if (araContext == nullptr)
+        return;
+
+    ScopedPluginDeactivator deactivator (*this);
+
+    auto& region = araContext->playbackRegion.getPlaybackRegion();
+    playbackRenderer.remove (region);
+    editorRenderer.remove (region);
+
+    if (documentController != nullptr)
+    {
+        const juce::ARAEditGuard editGuard (documentController->getDocumentController());
+        araContext.reset();
+    }
+    else
+    {
+        araContext.reset();
+    }
+
+    notifyEditorViewSelectionLocked();
+}
+
+void ARAHostEngine::unloadPlugin()
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    araBound.store (false);
+    hasActiveAudio.store (false);
+
+    detachAndDestroyContextLocked();
+
+    playbackRenderer = {};
+    editorRenderer = {};
+    rawExtensionInstance = nullptr;
+
+    if (innerPlugin != nullptr)
+    {
+        if (prepareParams.prepared)
+            innerPlugin->releaseResources();
+        innerPlugin.reset();
+    }
+
+    prepareParams.prepared = false;
+    contentAccessControllerPtr = nullptr;
+    modelUpdateControllerPtr = nullptr;
+    documentController.reset();
+    loadedDescription = {};
+    documentArchiveID.clear();
+    statusText = "No ARA plugin loaded";
+}
+
+bool ARAHostEngine::hasLoadedPlugin() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return innerPlugin != nullptr;
+}
+
+bool ARAHostEngine::isARABound() const
+{
+    return araBound.load();
+}
+
+juce::PluginDescription ARAHostEngine::getLoadedPluginDescription() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return loadedDescription;
+}
+
+juce::String ARAHostEngine::getStatusText() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return statusText;
+}
+
+std::unique_ptr<juce::AudioProcessorEditor> ARAHostEngine::createHostedEditor()
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    if (innerPlugin == nullptr || ! innerPlugin->hasEditor())
+        return nullptr;
+
+    return std::unique_ptr<juce::AudioProcessorEditor> (innerPlugin->createEditorAndMakeActive());
+}
+
+void ARAHostEngine::notifyHostedEditorAttached()
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    notifyEditorViewSelectionLocked();
+}
+
+void ARAHostEngine::setPreviewPlaying (bool shouldPlay)
+{
+    if (shouldPlay && ! previewPlaying.load())
+    {
+        // If preview cursor is beyond clip end, jump to clip start
+        const std::lock_guard<std::mutex> lock (configMutex);
+        if (currentClip != nullptr && currentClip->isValid() && prepareParams.sampleRate > 0.0)
+        {
+            const double curSec = static_cast<double> (previewTimeInSamples.load()) / prepareParams.sampleRate;
+            const double clipEnd = currentClip->startInPlaybackTime + currentClip->getDurationSeconds();
+            if (curSec < currentClip->startInPlaybackTime || curSec >= clipEnd)
+            {
+                previewTimeInSamples.store (static_cast<int64_t> (std::llround (currentClip->startInPlaybackTime * prepareParams.sampleRate)));
+            }
+        }
+    }
+    previewPlaying.store (shouldPlay);
+}
+
+void ARAHostEngine::setPreviewPositionSeconds (double timeSeconds)
+{
+    const double sr = prepareParams.sampleRate > 0.0 ? prepareParams.sampleRate : 44100.0;
+    previewTimeInSamples.store (static_cast<int64_t> (std::llround (std::max (0.0, timeSeconds) * sr)));
+    usePreviewCursorWhenStopped.store (true);
+}
+
+double ARAHostEngine::getPreviewPositionSeconds() const noexcept
+{
+    const double sr = prepareParams.sampleRate > 0.0 ? prepareParams.sampleRate : 44100.0;
+    return static_cast<double> (previewTimeInSamples.load()) / sr;
+}
+
+juce::AudioPlayHead::PositionInfo ARAHostEngine::makeStoppedPositionInfo (double bpmOverride) const noexcept
+{
+    const double sr = prepareParams.sampleRate > 0.0 ? prepareParams.sampleRate : 44100.0;
+    const double bpm = (bpmOverride > 1.0) ? bpmOverride : currentBpm;
+    const int64_t posSamples = previewTimeInSamples.load();
+    const double posSec = static_cast<double> (posSamples) / sr;
+
+    juce::AudioPlayHead::PositionInfo info;
+    info.setIsPlaying (false);
+    info.setTimeInSamples (posSamples);
+    info.setTimeInSeconds (posSec);
+    info.setBpm (bpm);
+    info.setPpqPosition (posSec * (bpm / 60.0));
+    info.setTimeSignature (juce::AudioPlayHead::TimeSignature { currentTimeSigNum, currentTimeSigDen });
+
+    if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.05)
+    {
+        const double cStart = previewCycleStartSec.load();
+        const double cEnd = cStart + previewCycleDurationSec.load();
+        info.setIsLooping (true);
+        info.setLoopPoints (juce::AudioPlayHead::LoopPoints {
+            cStart * (bpm / 60.0),
+            cEnd * (bpm / 60.0)
+        });
+    }
+
+    return info;
+}
+
+void ARAHostEngine::syncStoppedPlayHeadImmediate() noexcept
+{
+    if (! hostCurrentlyPlaying.load() && ! previewPlaying.load())
+        playHead.updatePosition (makeStoppedPositionInfo());
+}
+
+void ARAHostEngine::pumpPendingTransportCommands()
+{
+    static thread_local juce::int64 lastHeartbeatCheckMs = 0;
+    static thread_local juce::int64 lastIdlePumpMs = 0;
+    const auto now = juce::Time::currentTimeMillis();
+
+    if (now - lastHeartbeatCheckMs > 1000)
+    {
+        lastHeartbeatCheckMs = now;
+        helperAliveCached.store (ipc::isHelperAlive());
+    }
+
+    const double loopJumpSec = pendingLoopLocateSec.exchange (-1.0);
+    if (loopJumpSec >= 0.0 && helperAliveCached.load() && (now - lastLoopJumpMs) > 250)
+    {
+        lastLoopJumpMs = now;
+        lastLocateSentMs = now;
+        lastLocateSentSec = loopJumpSec;
+        ipc::sendMMCLocate (loopJumpSec);
+    }
+
+    // When Logic Pro puts a stopped audio track to sleep, pump a tiny silent 64-sample ProcessContext block
+    // at ~20Hz so Melodyne immediately draws clicked playhead/loop bars and RePitch drains any edit queues!
+    if (araBound.load() && ! hostCurrentlyPlaying.load() && ! previewPlaying.load()
+        && (now - lastRealAudioBlockMs.load()) > 80
+        && (now - lastIdlePumpMs) >= 45)
+    {
+        lastIdlePumpMs = now;
+
+        const juce::SpinLock::ScopedTryLockType audioScope (audioProcessLock);
+        if (audioScope.isLocked() && innerPlugin != nullptr && prepareParams.prepared)
+        {
+            const int innerCh = std::max (innerPlugin->getTotalNumInputChannels(),
+                                          innerPlugin->getTotalNumOutputChannels());
+            if (innerCh > 0 && idlePumpBuffer.getNumChannels() >= innerCh && idlePumpBuffer.getNumSamples() >= 64)
+            {
+                playHead.updatePosition (makeStoppedPositionInfo());
+                juce::AudioBuffer<float> silentView (idlePumpBuffer.getArrayOfWritePointers(), innerCh, 64);
+                silentView.clear();
+                idlePumpMidi.clear();
+                innerPlugin->processBlock (silentView, idlePumpMidi);
+            }
+        }
+    }
+}
+
+bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
+                                          const juce::MemoryBlock* araArchiveToRestore,
+                                          const juce::String& archiveDocID)
+{
+    detachAndDestroyContextLocked();
+
+    currentClip = std::move (clip);
+
+    if (currentClip == nullptr || ! currentClip->isValid())
+        return true;
+
+    if (documentController == nullptr || innerPlugin == nullptr)
+        return false;
+
+    auto& dc = documentController->getDocumentController();
+
+    const bool hasArchive = (araArchiveToRestore != nullptr && araArchiveToRestore->getSize() > 0);
+    const bool useARA2Persistency = dc.supportsPartialPersistency();
+
+    ArchivingController::ReaderContext readerCtx;
+    readerCtx.data = araArchiveToRestore;
+    readerCtx.documentArchiveID = (archiveDocID.isNotEmpty() ? archiveDocID : documentArchiveID).toStdString();
+    auto readerRef = ArchivingController::ReaderConverter::toHostRef (&readerCtx);
+
+    bool restoreOk = true;
+    {
+        ScopedPluginDeactivator deactivator (*this);
+
+        if (hasArchive && ! useARA2Persistency)
+        {
+            // ARA 1 monolithic restore bracket
+            restoreOk = dc.beginRestoringDocumentFromArchive (readerRef);
+            araContext = std::make_unique<ARADocumentContext> (dc, currentClip);
+            auto& region = araContext->playbackRegion.getPlaybackRegion();
+            playbackRenderer.add (region);
+            editorRenderer.add (region);
+            restoreOk = dc.endRestoringDocumentFromArchive (readerRef) && restoreOk;
+        }
+        else
+        {
+            // ARA 2 edit cycle: attach regions to renderers BEFORE endEditing() so attached UI sees a consistent graph!
+            const juce::ARAEditGuard editGuard (dc);
+            araContext = std::make_unique<ARADocumentContext> (dc, currentClip);
+
+            if (hasArchive && useARA2Persistency)
+                restoreOk = dc.restoreObjectsFromArchive (readerRef, nullptr);
+
+            auto& region = araContext->playbackRegion.getPlaybackRegion();
+            playbackRenderer.add (region);
+            editorRenderer.add (region);
+        }
+    }
+
+    notifyEditorViewSelectionLocked();
+    hasActiveAudio.store (true);
+    return restoreOk;
+}
+
+bool ARAHostEngine::setAudioClip (std::shared_ptr<AudioClipData> clip,
+                                  const juce::MemoryBlock* araArchiveToRestore,
+                                  const juce::String& archiveDocID)
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return rebuildContextLocked (std::move (clip), araArchiveToRestore, archiveDocID);
+}
+
+bool ARAHostEngine::setAudioClipStartTime (double newStartSeconds)
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    if (currentClip == nullptr || ! currentClip->isValid())
+        return false;
+
+    currentClip->startInPlaybackTime = std::max (0.0, newStartSeconds);
+
+    if (documentController != nullptr && araContext != nullptr)
+    {
+        auto& dc = documentController->getDocumentController();
+        const juce::ARAEditGuard editGuard (dc);
+        araContext->playbackRegion.updateStartInPlaybackTime (dc, currentClip->startInPlaybackTime);
+    }
+
+    return true;
+}
+
+void ARAHostEngine::clearAudioClip()
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+    detachAndDestroyContextLocked();
+    currentClip.reset();
+}
+
+std::shared_ptr<AudioClipData> ARAHostEngine::getAudioClip() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return currentClip;
+}
+
+bool ARAHostEngine::hasAudioClip() const
+{
+    return hasActiveAudio.load();
+}
+
+void ARAHostEngine::updateMusicalContextIfNeeded (double bpm, int timeSigNum, int timeSigDen)
+{
+    if (bpm <= 1.0)
+        return;
+
+    const bool changed = (std::abs (bpm - currentBpm) > 0.01)
+                         || (timeSigNum > 0 && timeSigNum != currentTimeSigNum)
+                         || (timeSigDen > 0 && timeSigDen != currentTimeSigDen);
+
+    if (! changed)
+        return;
+
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    currentBpm = bpm;
+    if (timeSigNum > 0)
+        currentTimeSigNum = timeSigNum;
+    if (timeSigDen > 0)
+        currentTimeSigDen = timeSigDen;
+
+    if (contentAccessControllerPtr != nullptr)
+        contentAccessControllerPtr->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
+
+    if (documentController != nullptr && araContext != nullptr)
+    {
+        auto& dc = documentController->getDocumentController();
+        const juce::ARAEditGuard editGuard (dc);
+        dc.updateMusicalContextContent (araContext->musicalContext.getPluginRef(),
+                                        nullptr,
+                                        ARA::ContentUpdateScopes::everythingIsAffected());
+    }
+}
+
+void ARAHostEngine::prepareToPlay (double sampleRate, int samplesPerBlock, int numInputChannels, int numOutputChannels)
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    prepareParams.sampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+    prepareParams.blockSize = samplesPerBlock > 0 ? samplesPerBlock : 512;
+    prepareParams.numInputs = std::max (1, numInputChannels);
+    prepareParams.numOutputs = std::max (1, numOutputChannels);
+
+    playHead.setFallbackSampleRate (prepareParams.sampleRate);
+
+    if (innerPlugin != nullptr)
+    {
+        if (prepareParams.prepared)
+            innerPlugin->releaseResources();
+
+        configureInnerBusLayoutLocked (prepareParams.numInputs, prepareParams.numOutputs);
+        innerPlugin->setRateAndBufferSizeDetails (prepareParams.sampleRate, prepareParams.blockSize);
+        innerPlugin->prepareToPlay (prepareParams.sampleRate, prepareParams.blockSize);
+        prepareParams.prepared = true;
+
+        const int scratchCh = std::max (2, std::max (innerPlugin->getTotalNumInputChannels(),
+                                                     innerPlugin->getTotalNumOutputChannels()));
+        channelAdaptBuffer.setSize (scratchCh, std::max (4096, prepareParams.blockSize * 2), false, true, false);
+        idlePumpBuffer.setSize (scratchCh, 64, false, true, false);
+    }
+}
+
+void ARAHostEngine::releaseResources()
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    if (innerPlugin != nullptr && prepareParams.prepared)
+    {
+        innerPlugin->releaseResources();
+        prepareParams.prepared = false;
+    }
+}
+
+void ARAHostEngine::setNonRealtime (bool isNonRealtime)
+{
+    const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    if (innerPlugin != nullptr)
+        innerPlugin->setNonRealtime (isNonRealtime);
+}
+
+bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
+                                  juce::MidiBuffer& midiMessages,
+                                  const juce::Optional<juce::AudioPlayHead::PositionInfo>& hostPosition)
+{
+    const juce::SpinLock::ScopedTryLockType audioScope (audioProcessLock);
+    if (! audioScope.isLocked() || innerPlugin == nullptr || ! araBound.load())
+        return false;
+
+    lastRealAudioBlockMs.store (juce::Time::currentTimeMillis());
+
+    const bool hostIsPlaying = hostPosition.hasValue() && hostPosition->getIsPlaying();
+    hostCurrentlyPlaying.store (hostIsPlaying);
+
+    const int numSamples = buffer.getNumSamples();
+    const double sr = prepareParams.sampleRate > 0.0 ? prepareParams.sampleRate : 44100.0;
+    const double bpm = (hostPosition.hasValue() && hostPosition->getBpm().hasValue() && *hostPosition->getBpm() > 1.0)
+                           ? *hostPosition->getBpm()
+                           : currentBpm;
+
+    // Detect if the user manually moved Logic Pro's playhead while stopped
+    int64_t hostSamples = -1;
+    if (hostPosition.hasValue())
+    {
+        if (auto s = hostPosition->getTimeInSamples(); s.hasValue())
+            hostSamples = *s;
+        else if (auto sec = hostPosition->getTimeInSeconds(); sec.hasValue())
+            hostSamples = static_cast<int64_t> (std::llround (*sec * sr));
+    }
+
+    const int64_t prevHostSamples = lastHostTimeInSamples.exchange (hostSamples);
+    if (! hostIsPlaying && hostSamples >= 0 && prevHostSamples >= 0 && hostSamples != prevHostSamples)
+    {
+        // Logic's playhead moved explicitly -> sync our cursor to Logic
+        usePreviewCursorWhenStopped.store (false);
+        previewTimeInSamples.store (hostSamples);
+    }
+
+    if (hostIsPlaying)
+    {
+        // Logic Pro is actively playing -> lock 100% to Logic's transport
+        previewPlaying.store (false);
+        usePreviewCursorWhenStopped.store (false);
+
+        auto effectivePos = *hostPosition;
+        const double hostSec = (hostSamples >= 0) ? (static_cast<double> (hostSamples) / sr) : 0.0;
+        lastHostSeconds.store (hostSec);
+
+        // If the user drew a Loop/Cycle inside Melodyne or RePitch, reflect it & wrap Logic Pro via MMC Locate!
+        if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.1)
+        {
+            const double cStart = previewCycleStartSec.load();
+            const double cEnd = cStart + previewCycleDurationSec.load();
+
+            if (! effectivePos.getIsLooping())
+            {
+                effectivePos.setIsLooping (true);
+                effectivePos.setLoopPoints (juce::AudioPlayHead::LoopPoints {
+                    cStart * (bpm / 60.0),
+                    cEnd * (bpm / 60.0)
+                });
+            }
+
+            if (hostSec >= (cEnd - 0.025) && hostSec < (cEnd + 1.0))
+                pendingLoopLocateSec.store (cStart);
+        }
+
+        playHead.updatePosition (effectivePos);
+
+        if (hostSamples >= 0)
+            previewTimeInSamples.store (hostSamples);
+    }
+    else if (previewPlaying.load())
+    {
+        // Local ARA preview playback (triggered by Spacebar / ruler click inside RePitch or Melodyne!)
+        int64_t posSamples = previewTimeInSamples.load();
+        double posSec = static_cast<double> (posSamples) / sr;
+
+        juce::AudioPlayHead::PositionInfo previewPos;
+        previewPos.setIsPlaying (true);
+        previewPos.setTimeInSamples (posSamples);
+        previewPos.setTimeInSeconds (posSec);
+        previewPos.setBpm (bpm);
+        previewPos.setPpqPosition (posSec * (bpm / 60.0));
+        previewPos.setTimeSignature (juce::AudioPlayHead::TimeSignature { currentTimeSigNum, currentTimeSigDen });
+
+        if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.05)
+        {
+            const double startSec = previewCycleStartSec.load();
+            const double endSec = startSec + previewCycleDurationSec.load();
+            previewPos.setIsLooping (true);
+            previewPos.setLoopPoints (juce::AudioPlayHead::LoopPoints {
+                startSec * (bpm / 60.0),
+                endSec * (bpm / 60.0)
+            });
+        }
+
+        playHead.updatePosition (previewPos);
+
+        // Advance local preview playhead for next block
+        int64_t nextSamples = posSamples + numSamples;
+        if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.05)
+        {
+            const int64_t cycleStart = static_cast<int64_t> (std::llround (previewCycleStartSec.load() * sr));
+            const int64_t cycleEnd = static_cast<int64_t> (std::llround ((previewCycleStartSec.load() + previewCycleDurationSec.load()) * sr));
+            if (nextSamples >= cycleEnd && cycleEnd > cycleStart)
+                nextSamples = cycleStart;
+        }
+        previewTimeInSamples.store (nextSamples);
+    }
+    else if (usePreviewCursorWhenStopped.load())
+    {
+        // User clicked a cursor position or loop inside RePitch / Melodyne while Logic is stopped
+        playHead.updatePosition (makeStoppedPositionInfo (bpm));
+    }
+    else
+    {
+        // Both stopped -> pass hostPosition, enriching with ARA cycle range so Melodyne draws the loop bar live!
+        if (hostPosition.hasValue())
+        {
+            auto stoppedPos = *hostPosition;
+            if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.05 && ! stoppedPos.getIsLooping())
+            {
+                const double cStart = previewCycleStartSec.load();
+                const double cEnd = cStart + previewCycleDurationSec.load();
+                stoppedPos.setIsLooping (true);
+                stoppedPos.setLoopPoints (juce::AudioPlayHead::LoopPoints {
+                    cStart * (bpm / 60.0),
+                    cEnd * (bpm / 60.0)
+                });
+            }
+            playHead.updatePosition (stoppedPos);
+        }
+        else
+        {
+            playHead.updatePosition (makeStoppedPositionInfo (bpm));
+        }
+    }
+
+    // If no audio source is attached yet, pass Logic's dry input straight through
+    if (! hasActiveAudio.load())
+        return false;
+
+    const int hostChannels = buffer.getNumChannels();
+    const int innerChannels = std::max (innerPlugin->getTotalNumInputChannels(),
+                                        innerPlugin->getTotalNumOutputChannels());
+
+    if (innerChannels <= 0 || numSamples <= 0)
+        return false;
+
+    // Clear input before ARA playback rendering so we only hear the tuned ARA output (no dry double-bleed)
+    if (hostChannels == innerChannels)
+    {
+        buffer.clear();
+        innerPlugin->processBlock (buffer, midiMessages);
+        return true;
+    }
+
+    // Channel count adaptation (e.g. Logic Mono track <-> Stereo VST3 ARA plugin) using pre-allocated buffer (zero malloc!)
+    if (channelAdaptBuffer.getNumChannels() < innerChannels || channelAdaptBuffer.getNumSamples() < numSamples)
+        return false;
+
+    juce::AudioBuffer<float> adaptedView (channelAdaptBuffer.getArrayOfWritePointers(), innerChannels, numSamples);
+    adaptedView.clear();
+    innerPlugin->processBlock (adaptedView, midiMessages);
+
+    for (int ch = 0; ch < hostChannels; ++ch)
+    {
+        const int srcCh = std::min (ch, innerChannels - 1);
+        buffer.copyFrom (ch, 0, adaptedView, srcCh, 0, numSamples);
+    }
+
+    return true;
+}
+
+void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+
+    parentXml.setAttribute ("bpm", currentBpm);
+    parentXml.setAttribute ("timeSigNum", currentTimeSigNum);
+    parentXml.setAttribute ("timeSigDen", currentTimeSigDen);
+
+    if (innerPlugin != nullptr)
+    {
+        if (auto descXml = loadedDescription.createXml())
+        {
+            auto* descContainer = parentXml.createNewChildElement ("HostedPlugin");
+            descContainer->addChildElement (descXml.release());
+        }
+
+        juce::MemoryBlock pluginChunk;
+        innerPlugin->getStateInformation (pluginChunk);
+        if (pluginChunk.getSize() > 0)
+        {
+            auto* chunkEl = parentXml.createNewChildElement ("InnerPluginState");
+            chunkEl->addTextElement (pluginChunk.toBase64Encoding());
+        }
+    }
+
+    if (currentClip != nullptr && currentClip->isValid())
+    {
+        auto* clipEl = parentXml.createNewChildElement ("AudioClip");
+        clipEl->setAttribute ("name", currentClip->name);
+        clipEl->setAttribute ("filePath", currentClip->sourceFilePath);
+        clipEl->setAttribute ("sampleRate", currentClip->sampleRate);
+        clipEl->setAttribute ("startInPlaybackTime", currentClip->startInPlaybackTime);
+        clipEl->setAttribute ("sourcePersistentID", currentClip->audioSourcePersistentID);
+        clipEl->setAttribute ("modPersistentID", currentClip->audioModificationPersistentID);
+
+        // If audio was captured directly from Logic (no file on disk), embed it as 24-bit WAV
+        if (currentClip->sourceFilePath.isEmpty())
+        {
+            juce::MemoryBlock wavBytes;
+            {
+                std::unique_ptr<juce::OutputStream> memStream = std::make_unique<juce::MemoryOutputStream> (wavBytes, false);
+                juce::WavAudioFormat wavFormat;
+                auto options = juce::AudioFormatWriterOptions()
+                                   .withSampleRate (currentClip->sampleRate)
+                                   .withNumChannels (currentClip->buffer.getNumChannels())
+                                   .withBitsPerSample (24);
+                if (auto writer = wavFormat.createWriterFor (memStream, options))
+                {
+                    writer->writeFromAudioSampleBuffer (currentClip->buffer, 0, currentClip->buffer.getNumSamples());
+                }
+            }
+
+            if (wavBytes.getSize() > 0)
+            {
+                auto* embeddedEl = clipEl->createNewChildElement ("EmbeddedWav");
+                embeddedEl->addTextElement (wavBytes.toBase64Encoding());
+            }
+        }
+    }
+
+    // Store full ARA2 document archive (all Melodyne / RePitch / VocAlign edits!)
+    if (documentController != nullptr && araContext != nullptr)
+    {
+        auto& dc = documentController->getDocumentController();
+        juce::MemoryBlock archiveData;
+        auto writerRef = ArchivingController::WriterConverter::toHostRef (&archiveData);
+
+        bool stored = false;
+        if (dc.supportsPartialPersistency())
+            stored = dc.storeObjectsToArchive (writerRef, nullptr);
+        else
+            stored = dc.storeDocumentToArchive (writerRef);
+
+        if (stored && archiveData.getSize() > 0)
+        {
+            auto* araEl = parentXml.createNewChildElement ("ARAArchive");
+            araEl->setAttribute ("documentArchiveID", documentArchiveID);
+            araEl->addTextElement (archiveData.toBase64Encoding());
+        }
+    }
+}
+
+bool ARAHostEngine::restoreStateFromXml (const juce::XmlElement& parentXml,
+                                         double sampleRate,
+                                         int blockSize,
+                                         int numInputChannels,
+                                         int numOutputChannels,
+                                         juce::String& errorMessage)
+{
+    currentBpm = parentXml.getDoubleAttribute ("bpm", 120.0);
+    currentTimeSigNum = parentXml.getIntAttribute ("timeSigNum", 4);
+    currentTimeSigDen = parentXml.getIntAttribute ("timeSigDen", 4);
+
+    // 1. Load hosted plugin description
+    if (auto* hostedContainer = parentXml.getChildByName ("HostedPlugin"))
+    {
+        if (auto* descEl = hostedContainer->getFirstChildElement())
+        {
+            juce::PluginDescription desc;
+            if (desc.loadFromXml (*descEl))
+            {
+                if (! loadPlugin (desc, sampleRate, blockSize, numInputChannels, numOutputChannels, errorMessage))
+                    return false;
+            }
+        }
+    }
+
+    // 2. Restore inner VST3 non-ARA state chunk (UI zoom, settings, etc.)
+    if (auto* chunkEl = parentXml.getChildByName ("InnerPluginState"))
+    {
+        juce::MemoryBlock pluginChunk;
+        if (pluginChunk.fromBase64Encoding (chunkEl->getAllSubText()) && pluginChunk.getSize() > 0)
+        {
+            const std::lock_guard<std::mutex> lock (configMutex);
+            if (innerPlugin != nullptr)
+                innerPlugin->setStateInformation (pluginChunk.getData(), static_cast<int> (pluginChunk.getSize()));
+        }
+    }
+
+    // 3. Reconstruct AudioClipData (from disk file or embedded captured WAV)
+    std::shared_ptr<AudioClipData> restoredClip;
+    if (auto* clipEl = parentXml.getChildByName ("AudioClip"))
+    {
+        const auto filePath = clipEl->getStringAttribute ("filePath");
+        const double startTime = clipEl->getDoubleAttribute ("startInPlaybackTime", 0.0);
+        const auto clipName = clipEl->getStringAttribute ("name");
+        const auto srcID = clipEl->getStringAttribute ("sourcePersistentID");
+        const auto modID = clipEl->getStringAttribute ("modPersistentID");
+
+        if (filePath.isNotEmpty() && juce::File (filePath).existsAsFile())
+        {
+            restoredClip = loadAudioFile (juce::File (filePath), startTime, errorMessage);
+        }
+        else if (auto* embeddedEl = clipEl->getChildByName ("EmbeddedWav"))
+        {
+            juce::MemoryBlock wavBytes;
+            if (wavBytes.fromBase64Encoding (embeddedEl->getAllSubText()) && wavBytes.getSize() > 0)
+            {
+                auto memIn = std::make_unique<juce::MemoryInputStream> (wavBytes, false);
+                juce::WavAudioFormat wavFormat;
+                if (auto reader = std::unique_ptr<juce::AudioFormatReader> (wavFormat.createReaderFor (memIn.release(), true)))
+                {
+                    restoredClip = std::make_shared<AudioClipData>();
+                    restoredClip->buffer.setSize (static_cast<int> (reader->numChannels),
+                                                  static_cast<int> (reader->lengthInSamples));
+                    reader->read (&restoredClip->buffer, 0, static_cast<int> (reader->lengthInSamples), 0, true, true);
+                    restoredClip->sampleRate = reader->sampleRate;
+                    restoredClip->startInPlaybackTime = startTime;
+                }
+            }
+        }
+
+        if (restoredClip != nullptr)
+        {
+            restoredClip->name = clipName;
+            if (srcID.isNotEmpty())
+                restoredClip->audioSourcePersistentID = srcID;
+            if (modID.isNotEmpty())
+                restoredClip->audioModificationPersistentID = modID;
+        }
+    }
+
+    // 4. Restore ARA archive together with the AudioClip!
+    juce::MemoryBlock araArchive;
+    juce::String archiveDocID;
+    if (auto* araEl = parentXml.getChildByName ("ARAArchive"))
+    {
+        archiveDocID = araEl->getStringAttribute ("documentArchiveID");
+        araArchive.fromBase64Encoding (araEl->getAllSubText());
+    }
+
+    if (restoredClip != nullptr)
+    {
+        return setAudioClip (std::move (restoredClip),
+                             araArchive.getSize() > 0 ? &araArchive : nullptr,
+                             archiveDocID);
+    }
+
+    return true;
+}
+
+} // namespace arabridge

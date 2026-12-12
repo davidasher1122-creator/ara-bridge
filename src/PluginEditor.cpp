@@ -1,0 +1,535 @@
+#include "PluginEditor.h"
+
+namespace arabridge
+{
+
+namespace
+{
+    juce::String formatTimeSeconds (double seconds)
+    {
+        if (seconds < 0.0)
+            seconds = 0.0;
+        const int mins = static_cast<int> (seconds / 60.0);
+        const double rem = seconds - mins * 60.0;
+        return juce::String::formatted ("%d:%05.2f", mins, rem);
+    }
+
+    juce::String shortPluginLabel (const juce::String& name)
+    {
+        if (name.containsIgnoreCase ("Melodyne"))   return "Melodyne";
+        if (name.containsIgnoreCase ("RePitch"))    return "RePitch";
+        if (name.containsIgnoreCase ("VocAlign"))   return "VocAlign 6";
+        if (name.containsIgnoreCase ("ACE Bridge")) return "ACE ARA";
+        return name.substring (0, 14);
+    }
+}
+
+ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
+    : AudioProcessorEditor (&p),
+      bridgeProcessor (p)
+{
+    setResizable (true, true);
+    setResizeLimits (860, 500, 3840, 2160);
+
+    // Ignore any stale inbox file written before this editor opened
+    lastConsumedInboxSeq = ipc::readInboxAudioFile().seq;
+
+    // Local preview / MMC Play button
+    playPreviewButton.onClick = [this]
+    {
+        if (ipc::isHelperAlive())
+        {
+            ipc::sendMMCPlay();
+        }
+        else
+        {
+            auto& eng = bridgeProcessor.getEngine();
+            eng.setPreviewPlaying (! eng.isPreviewPlaying());
+        }
+        updateToolbarState();
+    };
+    addAndMakeVisible (playPreviewButton);
+
+    // Load Audio File button
+    loadFileButton.setTooltip ("Load vocal file (.wav/.aif/.caf) — or press Shift+W in Logic with Helper running!");
+    loadFileButton.onClick = [this] { openAudioFileChooser(); };
+    addAndMakeVisible (loadFileButton);
+
+    // Align ARA clip start time to Logic Pro's current playhead
+    alignPlayheadButton.setTooltip ("Move loaded ARA audio start to Logic Pro's current playhead position");
+    alignPlayheadButton.onClick = [this]
+    {
+        bridgeProcessor.alignClipToPlayhead();
+        updateToolbarState();
+    };
+    addAndMakeVisible (alignPlayheadButton);
+
+    // Capture button (for offline Bounce-in-Place or real-time capture)
+    captureButton.setTooltip ("Arm Capture -> run Logic 'Bounce in Place' for ~1s offline capture");
+    captureButton.onClick = [this]
+    {
+        if (bridgeProcessor.isCaptureArmed() || bridgeProcessor.isActivelyCapturing())
+            bridgeProcessor.setCaptureArmed (false);
+        else
+            bridgeProcessor.setCaptureArmed (true);
+        updateToolbarState();
+    };
+    addAndMakeVisible (captureButton);
+
+    // Dry monitor bypass toggle
+    dryMonitorButton.setToggleState (bridgeProcessor.isMonitoringDry(), juce::dontSendNotification);
+    dryMonitorButton.onClick = [this]
+    {
+        bridgeProcessor.setMonitorDry (dryMonitorButton.getToggleState());
+        updateToolbarState();
+    };
+    addAndMakeVisible (dryMonitorButton);
+
+    // Clear audio button
+    clearButton.onClick = [this]
+    {
+        bridgeProcessor.clearAudio();
+        updateToolbarState();
+    };
+    addAndMakeVisible (clearButton);
+
+    // Helper status / launcher button (for Shift+W + CoreMIDI MMC playhead/Spacebar sync!)
+    helperButton.setTooltip ("ARA Bridge Helper enables Shift+W instant loading & Logic MMC playhead/Spacebar sync");
+    helperButton.onClick = [this] { launchHelperApp(); };
+    addAndMakeVisible (helperButton);
+
+    // Status label
+    statusLabel.setJustificationType (juce::Justification::centredRight);
+    statusLabel.setFont (juce::FontOptions (12.0f));
+    statusLabel.setColour (juce::Label::textColourId, juce::Colour (0xffc8d1dc));
+    addAndMakeVisible (statusLabel);
+
+    // Synchronous teardown BEFORE mutating ARA context; DEFERRED rebuild AFTER (gives Melodyne's Cocoa view 60ms to drain!)
+    bridgeProcessor.onBeforeHostedMutation = [this]
+    {
+        jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
+        hostedEditor.reset();
+    };
+
+    bridgeProcessor.onAfterHostedMutation = [this]
+    {
+        jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
+        scheduleRebuildHostedEditor (60);
+        updateToolbarState();
+        repaint();
+    };
+
+    bridgeProcessor.onStateChanged = [this]
+    {
+        juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+        juce::MessageManager::callAsync ([safeThis]
+        {
+            if (safeThis == nullptr)
+                return;
+            safeThis->updateToolbarState();
+        });
+    };
+
+    buildPluginButtons();
+    if (bridgeProcessor.getEngine().hasLoadedPlugin())
+        scheduleRebuildHostedEditor (40);
+
+    updateToolbarState();
+
+    setSize (1180, 760);
+    startTimerHz (10);
+}
+
+ARABridgeEditor::~ARABridgeEditor()
+{
+    stopTimer();
+    bridgeProcessor.onBeforeHostedMutation = nullptr;
+    bridgeProcessor.onAfterHostedMutation = nullptr;
+    bridgeProcessor.onStateChanged = nullptr;
+    hostedEditor.reset();
+}
+
+void ARABridgeEditor::buildPluginButtons()
+{
+    pluginButtons.clear();
+
+    const auto& plugins = bridgeProcessor.getAvailablePlugins();
+
+    // Sort priority: Melodyne, RePitch, VocAlign first!
+    juce::Array<int> orderedIndices;
+    auto addMatching = [&] (const char* keyword)
+    {
+        for (int i = 0; i < plugins.size(); ++i)
+            if (! orderedIndices.contains (i) && plugins.getReference (i).name.containsIgnoreCase (keyword))
+                orderedIndices.add (i);
+    };
+    addMatching ("Melodyne");
+    addMatching ("RePitch");
+    addMatching ("VocAlign");
+    for (int i = 0; i < plugins.size(); ++i)
+        if (! orderedIndices.contains (i))
+            orderedIndices.add (i);
+
+    for (const int idx : orderedIndices)
+    {
+        const auto& desc = plugins.getReference (idx);
+        auto* btn = pluginButtons.add (new juce::TextButton (shortPluginLabel (desc.name)));
+        btn->setTooltip ("Load " + desc.name + " in native ARA2 mode");
+        btn->getProperties().set ("pluginIndex", idx);
+        btn->onClick = [this, idx] { selectPluginByIndex (idx); };
+        addAndMakeVisible (btn);
+    }
+
+    resized();
+}
+
+void ARABridgeEditor::selectPluginByIndex (int idx)
+{
+    const auto& plugins = bridgeProcessor.getAvailablePlugins();
+    if (idx < 0 || idx >= plugins.size())
+        return;
+
+    lastErrorText.clear();
+    juce::String err;
+    const bool ok = bridgeProcessor.loadARAPlugin (plugins.getReference (idx), err);
+    if (! ok)
+        lastErrorText = err;
+
+    updateToolbarState();
+    repaint();
+}
+
+void ARABridgeEditor::scheduleRebuildHostedEditor (int delayMs)
+{
+    juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+    juce::Timer::callAfterDelay (delayMs, [safeThis]
+    {
+        if (safeThis != nullptr)
+            safeThis->rebuildHostedEditorNow();
+    });
+}
+
+void ARABridgeEditor::rebuildHostedEditorNow()
+{
+    hostedEditor.reset();
+
+    if (! bridgeProcessor.getEngine().hasLoadedPlugin())
+        return;
+
+    hostedEditor = bridgeProcessor.getEngine().createHostedEditor();
+    if (hostedEditor != nullptr)
+    {
+        addAndMakeVisible (hostedEditor.get());
+        resized();
+
+        juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+        juce::Timer::callAfterDelay (30, [safeThis]
+        {
+            if (safeThis != nullptr)
+                safeThis->bridgeProcessor.getEngine().notifyHostedEditorAttached();
+        });
+    }
+}
+
+void ARABridgeEditor::openAudioFileChooser()
+{
+    fileChooser = std::make_unique<juce::FileChooser> (
+        "Select Vocal / Audio File for ARA",
+        juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+        "*.wav;*.aif;*.aiff;*.caf;*.flac;*.mp3;*.m4a");
+
+    const auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+    fileChooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+    {
+        const auto file = fc.getResult();
+        if (! file.existsAsFile())
+            return;
+
+        // Defer out of NSSavePanel's ViewBridge KVO stack before tearing down/rebuilding Melodyne's IPlugView!
+        juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+        juce::MessageManager::callAsync ([safeThis, file]
+        {
+            if (safeThis == nullptr)
+                return;
+
+            juce::String err;
+            if (! safeThis->bridgeProcessor.loadAudioFile (file, err))
+                safeThis->lastErrorText = err;
+            else
+                safeThis->lastErrorText.clear();
+
+            safeThis->updateToolbarState();
+            safeThis->repaint();
+        });
+    });
+}
+
+void ARABridgeEditor::pollShiftWInbox()
+{
+    if (! isShowing())
+        return;
+
+    const auto entry = ipc::readInboxAudioFile();
+    if (entry.seq > lastConsumedInboxSeq && entry.file.existsAsFile())
+    {
+        lastConsumedInboxSeq = entry.seq;
+
+        // If user hasn't picked a plugin yet, auto-load Melodyne (or first available plugin)
+        if (! bridgeProcessor.getEngine().hasLoadedPlugin() && pluginButtons.size() > 0)
+        {
+            const int firstIdx = static_cast<int> (pluginButtons[0]->getProperties()["pluginIndex"]);
+            selectPluginByIndex (firstIdx);
+        }
+
+        juce::String err;
+        if (! bridgeProcessor.loadAudioFile (entry.file, err))
+            lastErrorText = err;
+        else
+            lastErrorText.clear();
+
+        updateToolbarState();
+        repaint();
+    }
+}
+
+void ARABridgeEditor::launchHelperApp()
+{
+    juce::File helperApp ("/Applications/ARA Bridge Helper.app");
+    if (! helperApp.exists())
+        helperApp = juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+                        .getChildFile ("Applications/ARA Bridge Helper.app");
+    if (helperApp.exists())
+        helperApp.startAsProcess();
+}
+
+void ARABridgeEditor::updateToolbarState()
+{
+    // Highlight whichever ARA plugin is currently loaded
+    const auto loadedDesc = bridgeProcessor.getEngine().getLoadedPluginDescription();
+    const bool hasLoaded = bridgeProcessor.getEngine().hasLoadedPlugin();
+    const auto& plugins = bridgeProcessor.getAvailablePlugins();
+
+    for (auto* btn : pluginButtons)
+    {
+        const int idx = static_cast<int> (btn->getProperties()["pluginIndex"]);
+        bool isCurrent = false;
+        if (hasLoaded && idx >= 0 && idx < plugins.size())
+        {
+            const auto& d = plugins.getReference (idx);
+            isCurrent = (d.fileOrIdentifier == loadedDesc.fileOrIdentifier && d.uniqueId == loadedDesc.uniqueId);
+        }
+
+        if (isCurrent)
+            btn->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1f6feb));
+        else
+            btn->removeColour (juce::TextButton::buttonColourId);
+    }
+
+    const bool helperLive = ipc::isHelperAlive();
+    helperButton.setButtonText (helperLive ? "Helper OK" : "Start Helper");
+    if (helperLive)
+        helperButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff238636));
+    else
+        helperButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff484f58));
+
+    const bool previewing = bridgeProcessor.getEngine().isPreviewPlaying();
+    playPreviewButton.setButtonText (previewing ? "Stop" : "Play");
+    if (previewing)
+        playPreviewButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff238636));
+    else
+        playPreviewButton.removeColour (juce::TextButton::buttonColourId);
+
+    const bool armed = bridgeProcessor.isCaptureArmed();
+    const bool capturing = bridgeProcessor.isActivelyCapturing();
+
+    if (capturing)
+    {
+        captureButton.setButtonText (juce::String (bridgeProcessor.getCapturedSeconds(), 1) + "s Stop");
+        captureButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xffd93838));
+    }
+    else if (armed)
+    {
+        captureButton.setButtonText ("Armed!");
+        captureButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xffb85d19));
+    }
+    else
+    {
+        captureButton.setButtonText ("Capture");
+        captureButton.removeColour (juce::TextButton::buttonColourId);
+    }
+
+    dryMonitorButton.setToggleState (bridgeProcessor.isMonitoringDry(), juce::dontSendNotification);
+
+    const auto& engine = bridgeProcessor.getEngine();
+    juce::String status;
+
+    if (lastErrorText.isNotEmpty())
+    {
+        status = "Error: " + lastErrorText;
+        statusLabel.setColour (juce::Label::textColourId, juce::Colour (0xffff7b7b));
+    }
+    else
+    {
+        statusLabel.setColour (juce::Label::textColourId,
+                               engine.isARABound() ? juce::Colour (0xff7ee787) : juce::Colour (0xffc8d1dc));
+
+        if (auto clip = engine.getAudioClip(); clip != nullptr && clip->isValid())
+        {
+            status = clip->name + " (" + juce::String (clip->getDurationSeconds(), 1) + "s @ "
+                     + formatTimeSeconds (clip->startInPlaybackTime) + ")";
+        }
+        else
+        {
+            status = engine.isARABound() ? "Press Shift+W in Logic or Load..." : "Pick a plugin";
+        }
+
+        const float progress = engine.getAnalysisProgress();
+        if (engine.hasAudioClip() && progress < 0.99f)
+            status += " | " + juce::String (static_cast<int> (progress * 100.0f)) + "%";
+
+        status += " | " + juce::String (bridgeProcessor.getLastHostBpm(), 1) + " BPM"
+                  + " | PID " + juce::String (bridgeProcessor.getCurrentProcessId());
+    }
+
+    statusLabel.setText (status, juce::dontSendNotification);
+}
+
+void ARABridgeEditor::timerCallback()
+{
+    pollShiftWInbox();
+    updateToolbarState();
+}
+
+void ARABridgeEditor::paint (juce::Graphics& g)
+{
+    g.fillAll (juce::Colour (0xff16191e));
+
+    auto toolbarArea = getLocalBounds().removeFromTop (kToolbarHeight);
+    g.setColour (juce::Colour (0xff21262e));
+    g.fillRect (toolbarArea);
+
+    g.setColour (juce::Colour (0xff343c47));
+    g.drawLine (0.0f, static_cast<float> (kToolbarHeight - 1),
+                static_cast<float> (getWidth()), static_cast<float> (kToolbarHeight - 1), 1.0f);
+
+    if (hostedEditor == nullptr)
+    {
+        auto contentArea = getLocalBounds().withTrimmedTop (kToolbarHeight);
+        g.setColour (juce::Colour (0xff8b949e));
+        g.setFont (juce::FontOptions (15.5f));
+
+        juce::String msg;
+        if (lastErrorText.isNotEmpty())
+        {
+            msg = "Error:\n" + lastErrorText;
+        }
+        else if (bridgeProcessor.getEngine().hasLoadedPlugin())
+        {
+            msg = "Loading " + bridgeProcessor.getEngine().getLoadedPluginDescription().name + "...";
+        }
+        else
+        {
+            msg = "ARA Bridge (Stage 2)\n\n"
+                  "1. Click Melodyne, RePitch, or VocAlign 6 above.\n"
+                  "2. Click 'Start Helper' once -> enables Shift+W instant loading AND Logic MMC playhead/Spacebar control!\n"
+                  "3. Select your vocal region in Logic & press Shift+W (or click Load... / drag a file here).";
+        }
+
+        g.drawFittedText (msg, contentArea.reduced (40), juce::Justification::centred, 6);
+    }
+}
+
+void ARABridgeEditor::resized()
+{
+    auto area = getLocalBounds();
+    auto toolbar = area.removeFromTop (kToolbarHeight).reduced (8, 9);
+
+    for (auto* btn : pluginButtons)
+    {
+        btn->setBounds (toolbar.removeFromLeft (86));
+        toolbar.removeFromLeft (4);
+    }
+
+    toolbar.removeFromLeft (6);
+
+    loadFileButton.setBounds (toolbar.removeFromLeft (68));
+    toolbar.removeFromLeft (4);
+
+    alignPlayheadButton.setBounds (toolbar.removeFromLeft (84));
+    toolbar.removeFromLeft (4);
+
+    playPreviewButton.setBounds (toolbar.removeFromLeft (50));
+    toolbar.removeFromLeft (4);
+
+    captureButton.setBounds (toolbar.removeFromLeft (72));
+    toolbar.removeFromLeft (4);
+
+    dryMonitorButton.setBounds (toolbar.removeFromLeft (48));
+    toolbar.removeFromLeft (4);
+
+    clearButton.setBounds (toolbar.removeFromLeft (48));
+    toolbar.removeFromLeft (6);
+
+    helperButton.setBounds (toolbar.removeFromLeft (88));
+    toolbar.removeFromLeft (8);
+
+    statusLabel.setBounds (toolbar);
+
+    if (hostedEditor != nullptr)
+        hostedEditor->setBounds (area);
+}
+
+bool ARABridgeEditor::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    if (files.size() != 1)
+        return false;
+
+    const auto f = files[0].toLowerCase();
+    return f.endsWith (".wav") || f.endsWith (".aif") || f.endsWith (".aiff")
+           || f.endsWith (".caf") || f.endsWith (".flac") || f.endsWith (".mp3") || f.endsWith (".m4a");
+}
+
+void ARABridgeEditor::filesDropped (const juce::StringArray& files, int, int)
+{
+    if (files.isEmpty())
+        return;
+
+    const juce::File droppedFile (files[0]);
+    juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+    juce::MessageManager::callAsync ([safeThis, droppedFile]
+    {
+        if (safeThis == nullptr)
+            return;
+
+        juce::String err;
+        if (! safeThis->bridgeProcessor.loadAudioFile (droppedFile, err))
+            safeThis->lastErrorText = err;
+        else
+            safeThis->lastErrorText.clear();
+
+        safeThis->updateToolbarState();
+        safeThis->repaint();
+    });
+}
+
+bool ARABridgeEditor::keyPressed (const juce::KeyPress& key)
+{
+    if (key == juce::KeyPress::spaceKey && bridgeProcessor.getEngine().hasAudioClip())
+    {
+        if (ipc::isHelperAlive())
+        {
+            ipc::sendMMCPlay();
+        }
+        else
+        {
+            auto& eng = bridgeProcessor.getEngine();
+            eng.setPreviewPlaying (! eng.isPreviewPlaying());
+        }
+        updateToolbarState();
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace arabridge
