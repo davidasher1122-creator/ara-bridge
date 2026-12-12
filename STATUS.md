@@ -42,6 +42,7 @@
    - If same `AUHostingService` process: build a process-wide shared `ARADocumentController` manager so multiple tracks share one ARA document (unlocking **VocAlign 6 Pro Guide + Dub** and **Melodyne multi-track view** natively in Logic!).
    - If separate processes: design lightweight IPC audio/region sharing between instances.
 3. **Stage 4 — Community Release Polish:**
+   - **External Editor Pass-Through / Router (iZotope RX compatibility!):** Logic Pro only allows one External Sample Editor slot, and many engineers already use it for **iZotope RX**. Add a "Fallback External Editor" setting in `ARA Bridge Helper` (e.g., iZotope RX): when an `ARA Bridge` plugin window is open, `Shift + W` loads straight into ARA Bridge; when no `ARA Bridge` window is open (or when holding a modifier key), `ARA Bridge Helper` automatically forwards the file straight to **iZotope RX**!
    - Auto-scan / "Add VST3..." picker for any ARA2 VST3 on a user's Mac.
    - Auto-correlation sample-accurate timeline alignment on `Shift + W` loads.
    - Packaging, installer/DMG, README setup guide, and Apple Developer signing/notarization notes.
