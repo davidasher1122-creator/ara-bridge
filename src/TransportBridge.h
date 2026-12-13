@@ -81,6 +81,11 @@ namespace ipc
             return send ("LOCATE " + juce::String (seconds, 6));
         }
 
+        bool sendLoopWrap (double startSeconds)
+        {
+            return send ("LOOP " + juce::String (startSeconds, 6));
+        }
+
     private:
         juce::DatagramSocket sock { false };
     };
@@ -96,6 +101,7 @@ namespace ipc
     inline bool sendMMCPlay()                    { return sendHelperCommand ("PLAY"); }
     inline bool sendMMCStop()                    { return sendHelperCommand ("STOP"); }
     inline bool sendMMCLocate (double seconds)   { return sendHelperCommand ("LOCATE " + juce::String (seconds, 6)); }
+    inline bool sendMMCLoopWrap (double seconds) { return sendHelperCommand ("LOOP " + juce::String (seconds, 6)); }
 
     // Write file path from External Audio File Editor (Shift+W) into shared inbox
     inline void writeInboxAudioFile (const juce::File& audioFile)

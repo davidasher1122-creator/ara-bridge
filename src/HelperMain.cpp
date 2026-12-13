@@ -73,6 +73,21 @@ public:
         }
     }
 
+    // Clean atomic loop re-cue: STOP -> Locate while stopped -> PLAY so Logic doesn't roll past loop start while re-buffering!
+    void sendLoopWrap (double startSeconds)
+    {
+        if (midiOut == nullptr)
+            return;
+
+        const int fps = configuredFps.load();
+        midiOut->sendMessageNow (arabridge::ipc::makeMMCStopMessage());
+        juce::Thread::sleep (18);
+        midiOut->sendMessageNow (arabridge::ipc::makeMMCLocateMessage (startSeconds, fps));
+        juce::Thread::sleep (28);
+        midiOut->sendMessageNow (arabridge::ipc::makeMMCPlayMessage());
+        log ("MMC -> LOOP WRAP to " + juce::String (startSeconds, 3) + "s (" + juce::String (fps) + " fps)");
+    }
+
 private:
     void run() override
     {
@@ -104,6 +119,12 @@ private:
                 auto tokens = juce::StringArray::fromTokens (cmd, " ", "");
                 const double sec = tokens.size() >= 2 ? tokens[1].getDoubleValue() : 0.0;
                 sendLocate (sec);
+            }
+            else if (cmd.startsWith ("LOOP "))
+            {
+                auto tokens = juce::StringArray::fromTokens (cmd, " ", "");
+                const double sec = tokens.size() >= 2 ? tokens[1].getDoubleValue() : 0.0;
+                sendLoopWrap (sec);
             }
         }
     }
