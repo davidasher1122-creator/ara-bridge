@@ -32,7 +32,7 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     setResizeLimits (860, 500, 3840, 2160);
 
     // Ignore any stale inbox file written before this editor opened
-    lastConsumedInboxSeq = ipc::readInboxAudioFile().seq;
+    lastConsumedInboxSeq = ipc::readInboxAudioFile (lastInboxModTimeMs).seq;
 
     // Local preview / MMC Play button
     playPreviewButton.onClick = [this]
@@ -132,12 +132,12 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
 
     buildPluginButtons();
     if (bridgeProcessor.getEngine().hasLoadedPlugin())
-        scheduleRebuildHostedEditor (40);
+        scheduleRebuildHostedEditor (80);
 
     updateToolbarState();
 
     setSize (1180, 760);
-    startTimerHz (10);
+    startTimerHz (5);
 }
 
 ARABridgeEditor::~ARABridgeEditor()
@@ -153,28 +153,28 @@ void ARABridgeEditor::buildPluginButtons()
 {
     pluginButtons.clear();
 
-    const auto& plugins = bridgeProcessor.getAvailablePlugins();
+    const auto& bundles = bridgeProcessor.getAvailableBundles();
 
     // Sort priority: Melodyne, RePitch, VocAlign first!
     juce::Array<int> orderedIndices;
     auto addMatching = [&] (const char* keyword)
     {
-        for (int i = 0; i < plugins.size(); ++i)
-            if (! orderedIndices.contains (i) && plugins.getReference (i).name.containsIgnoreCase (keyword))
+        for (int i = 0; i < bundles.size(); ++i)
+            if (! orderedIndices.contains (i) && bundles.getReference (i).displayName.containsIgnoreCase (keyword))
                 orderedIndices.add (i);
     };
     addMatching ("Melodyne");
     addMatching ("RePitch");
     addMatching ("VocAlign");
-    for (int i = 0; i < plugins.size(); ++i)
+    for (int i = 0; i < bundles.size(); ++i)
         if (! orderedIndices.contains (i))
             orderedIndices.add (i);
 
     for (const int idx : orderedIndices)
     {
-        const auto& desc = plugins.getReference (idx);
-        auto* btn = pluginButtons.add (new juce::TextButton (shortPluginLabel (desc.name)));
-        btn->setTooltip ("Load " + desc.name + " in native ARA2 mode");
+        const auto& c = bundles.getReference (idx);
+        auto* btn = pluginButtons.add (new juce::TextButton (shortPluginLabel (c.displayName)));
+        btn->setTooltip ("Load " + c.displayName + " in native ARA2 mode");
         btn->getProperties().set ("pluginIndex", idx);
         btn->onClick = [this, idx] { selectPluginByIndex (idx); };
         addAndMakeVisible (btn);
@@ -185,13 +185,13 @@ void ARABridgeEditor::buildPluginButtons()
 
 void ARABridgeEditor::selectPluginByIndex (int idx)
 {
-    const auto& plugins = bridgeProcessor.getAvailablePlugins();
-    if (idx < 0 || idx >= plugins.size())
+    const auto& bundles = bridgeProcessor.getAvailableBundles();
+    if (idx < 0 || idx >= bundles.size())
         return;
 
     lastErrorText.clear();
     juce::String err;
-    const bool ok = bridgeProcessor.loadARAPlugin (plugins.getReference (idx), err);
+    const bool ok = bridgeProcessor.loadARABundle (bundles.getReference (idx).bundleFile, err);
     if (! ok)
         lastErrorText = err;
 
@@ -201,10 +201,11 @@ void ARABridgeEditor::selectPluginByIndex (int idx)
 
 void ARABridgeEditor::scheduleRebuildHostedEditor (int delayMs)
 {
+    const uint64_t token = ++pendingRebuildToken;
     juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
-    juce::Timer::callAfterDelay (delayMs, [safeThis]
+    juce::Timer::callAfterDelay (delayMs, [safeThis, token]
     {
-        if (safeThis != nullptr)
+        if (safeThis != nullptr && safeThis->pendingRebuildToken == token)
             safeThis->rebuildHostedEditorNow();
     });
 }
@@ -216,14 +217,24 @@ void ARABridgeEditor::rebuildHostedEditorNow()
     if (! bridgeProcessor.getEngine().hasLoadedPlugin())
         return;
 
+    // Never attach Melodyne/RePitch IPlugView to an unshown or zero-sized ViewBridge NSView!
+    auto contentArea = getLocalBounds().withTrimmedTop (kToolbarHeight);
+    if (! isShowing() || contentArea.getWidth() < 100 || contentArea.getHeight() < 100)
+    {
+        scheduleRebuildHostedEditor (60);
+        return;
+    }
+
     hostedEditor = bridgeProcessor.getEngine().createHostedEditor();
     if (hostedEditor != nullptr)
     {
+        // Set non-zero bounds BEFORE addAndMakeVisible so componentVisibilityChanged() gets a valid NSView frame!
+        hostedEditor->setBounds (contentArea);
         addAndMakeVisible (hostedEditor.get());
         resized();
 
         juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
-        juce::Timer::callAfterDelay (30, [safeThis]
+        juce::Timer::callAfterDelay (40, [safeThis]
         {
             if (safeThis != nullptr)
                 safeThis->bridgeProcessor.getEngine().notifyHostedEditorAttached();
@@ -269,7 +280,7 @@ void ARABridgeEditor::pollShiftWInbox()
     if (! isShowing())
         return;
 
-    const auto entry = ipc::readInboxAudioFile();
+    const auto entry = ipc::readInboxAudioFile (lastInboxModTimeMs);
     if (entry.seq > lastConsumedInboxSeq && entry.file.existsAsFile())
     {
         lastConsumedInboxSeq = entry.seq;
@@ -307,16 +318,15 @@ void ARABridgeEditor::updateToolbarState()
     // Highlight whichever ARA plugin is currently loaded
     const auto loadedDesc = bridgeProcessor.getEngine().getLoadedPluginDescription();
     const bool hasLoaded = bridgeProcessor.getEngine().hasLoadedPlugin();
-    const auto& plugins = bridgeProcessor.getAvailablePlugins();
+    const auto& bundles = bridgeProcessor.getAvailableBundles();
 
     for (auto* btn : pluginButtons)
     {
         const int idx = static_cast<int> (btn->getProperties()["pluginIndex"]);
         bool isCurrent = false;
-        if (hasLoaded && idx >= 0 && idx < plugins.size())
+        if (hasLoaded && idx >= 0 && idx < bundles.size())
         {
-            const auto& d = plugins.getReference (idx);
-            isCurrent = (d.fileOrIdentifier == loadedDesc.fileOrIdentifier && d.uniqueId == loadedDesc.uniqueId);
+            isCurrent = (bundles.getReference (idx).bundleFile.getFullPathName() == loadedDesc.fileOrIdentifier);
         }
 
         if (isCurrent)

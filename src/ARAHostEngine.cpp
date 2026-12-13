@@ -672,6 +672,61 @@ ARAHostEngine::~ARAHostEngine()
     unloadPlugin();
 }
 
+juce::Array<ARABundleCandidate> ARAHostEngine::discoverKnownARABundles()
+{
+    juce::Array<ARABundleCandidate> results;
+
+    const juce::StringArray searchDirs {
+        "/Library/Audio/Plug-Ins/VST3",
+        juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+            .getChildFile ("Library/Audio/Plug-Ins/VST3")
+            .getFullPathName()
+    };
+
+    const juce::StringArray knownKeywords {
+        "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
+        "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
+        " ara", "_ara", "-ara"
+    };
+
+    for (const auto& dirPath : searchDirs)
+    {
+        juce::File dir (dirPath);
+        if (! dir.isDirectory())
+            continue;
+
+        for (const auto& entry : juce::RangedDirectoryIterator (dir, false, "*.vst3", juce::File::findDirectories))
+        {
+            const auto bundle = entry.getFile();
+            const auto lowerName = bundle.getFileName().toLowerCase();
+
+            // Skip known non-ARA editions purely by filename (never dlopen them!)
+            if (lowerName.contains ("access"))
+                continue;
+
+            bool matches = false;
+            for (const auto& kw : knownKeywords)
+            {
+                if (lowerName.contains (kw))
+                {
+                    matches = true;
+                    break;
+                }
+            }
+
+            if (matches)
+            {
+                ARABundleCandidate c;
+                c.bundleFile = bundle;
+                c.displayName = bundle.getFileNameWithoutExtension();
+                results.add (c);
+            }
+        }
+    }
+
+    return results;
+}
+
 juce::Array<juce::PluginDescription> ARAHostEngine::scanVST3Bundle (const juce::File& vst3Bundle)
 {
     juce::Array<juce::PluginDescription> results;
@@ -695,56 +750,42 @@ juce::Array<juce::PluginDescription> ARAHostEngine::scanKnownARAPlugins()
 {
     juce::Array<juce::PluginDescription> results;
 
-    const juce::StringArray searchDirs {
-        "/Library/Audio/Plug-Ins/VST3",
-        juce::File::getSpecialLocation (juce::File::userHomeDirectory)
-            .getChildFile ("Library/Audio/Plug-Ins/VST3")
-            .getFullPathName()
-    };
-
-    // Fast targeted filter for known ARA2 plugins so we don't scan 300 unrelated VST3s on startup
-    const juce::StringArray knownKeywords {
-        "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
-        "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
-        " ara", "_ara", "-ara"
-    };
-
-    for (const auto& dirPath : searchDirs)
+    for (const auto& candidate : discoverKnownARABundles())
     {
-        juce::File dir (dirPath);
-        if (! dir.isDirectory())
-            continue;
-
-        for (const auto& entry : juce::RangedDirectoryIterator (dir, false, "*.vst3", juce::File::findDirectories))
-        {
-            const auto bundle = entry.getFile();
-            const auto lowerName = bundle.getFileName().toLowerCase();
-
-            bool matches = false;
-            for (const auto& kw : knownKeywords)
-            {
-                if (lowerName.contains (kw))
-                {
-                    matches = true;
-                    break;
-                }
-            }
-
-            if (matches)
-            {
-                auto found = scanVST3Bundle (bundle);
-                for (const auto& d : found)
-                {
-                    // Skip known non-ARA editions (e.g. Auto-Tune Access) unless they explicitly report ARA
-                    if (! d.hasARAExtension && d.name.toLowerCase().contains ("access"))
-                        continue;
-                    results.add (d);
-                }
-            }
-        }
+        auto found = scanVST3Bundle (candidate.bundleFile);
+        for (const auto& d : found)
+            results.add (d);
     }
 
     return results;
+}
+
+bool ARAHostEngine::loadPluginFromBundle (const juce::File& vst3Bundle,
+                                          double sampleRate,
+                                          int blockSize,
+                                          int numInputChannels,
+                                          int numOutputChannels,
+                                          juce::String& errorMessage)
+{
+    auto found = scanVST3Bundle (vst3Bundle);
+    if (found.isEmpty())
+    {
+        errorMessage = "No VST3 plugin found in " + vst3Bundle.getFileName();
+        return false;
+    }
+
+    // Prefer an entry explicitly marked hasARAExtension, else use the first entry
+    const juce::PluginDescription* chosen = &found.getReference (0);
+    for (const auto& d : found)
+    {
+        if (d.hasARAExtension)
+        {
+            chosen = &d;
+            break;
+        }
+    }
+
+    return loadPlugin (*chosen, sampleRate, blockSize, numInputChannels, numOutputChannels, errorMessage);
 }
 
 std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& file,
@@ -952,8 +993,9 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
 
     const int scratchCh = std::max (2, std::max (innerPlugin->getTotalNumInputChannels(),
                                                  innerPlugin->getTotalNumOutputChannels()));
-    channelAdaptBuffer.setSize (scratchCh, std::max (4096, prepareParams.blockSize * 2), false, true, false);
-    idlePumpBuffer.setSize (scratchCh, 64, false, true, false);
+    const int scratchSamples = std::max (4096, prepareParams.blockSize * 2);
+    channelAdaptBuffer.setSize (scratchCh, scratchSamples, false, true, false);
+    idlePumpBuffer.setSize (scratchCh, scratchSamples, false, true, false);
     helperAliveCached.store (ipc::isHelperAlive());
 
     loadedDescription = description;
@@ -1164,13 +1206,15 @@ juce::AudioPlayHead::PositionInfo ARAHostEngine::makeStoppedPositionInfo (double
 void ARAHostEngine::syncStoppedPlayHeadImmediate() noexcept
 {
     if (! hostCurrentlyPlaying.load() && ! previewPlaying.load())
+    {
         playHead.updatePosition (makeStoppedPositionInfo());
+        idleContextDirty.store (true);
+    }
 }
 
 void ARAHostEngine::pumpPendingTransportCommands()
 {
     static thread_local juce::int64 lastHeartbeatCheckMs = 0;
-    static thread_local juce::int64 lastIdlePumpMs = 0;
     const auto now = juce::Time::currentTimeMillis();
 
     if (now - lastHeartbeatCheckMs > 1000)
@@ -1188,23 +1232,22 @@ void ARAHostEngine::pumpPendingTransportCommands()
         ipc::sendMMCLocate (loopJumpSec);
     }
 
-    // When Logic Pro puts a stopped audio track to sleep, pump a tiny silent 64-sample ProcessContext block
-    // at ~20Hz so Melodyne immediately draws clicked playhead/loop bars and RePitch drains any edit queues!
+    // One-shot ProcessContext push ONLY when user clicked ruler / changed loop while Logic's track is asleep (>300ms).
+    // Never runs continuously (zero idle CPU, zero contention with Logic's real-time AUOOPRenderingServer thread!).
     if (araBound.load() && ! hostCurrentlyPlaying.load() && ! previewPlaying.load()
-        && (now - lastRealAudioBlockMs.load()) > 80
-        && (now - lastIdlePumpMs) >= 45)
+        && (now - lastRealAudioBlockMs.load()) > 300
+        && idleContextDirty.exchange (false))
     {
-        lastIdlePumpMs = now;
-
         const juce::SpinLock::ScopedTryLockType audioScope (audioProcessLock);
         if (audioScope.isLocked() && innerPlugin != nullptr && prepareParams.prepared)
         {
             const int innerCh = std::max (innerPlugin->getTotalNumInputChannels(),
                                           innerPlugin->getTotalNumOutputChannels());
-            if (innerCh > 0 && idlePumpBuffer.getNumChannels() >= innerCh && idlePumpBuffer.getNumSamples() >= 64)
+            const int blockSz = juce::jlimit (64, idlePumpBuffer.getNumSamples(), prepareParams.blockSize);
+            if (innerCh > 0 && idlePumpBuffer.getNumChannels() >= innerCh)
             {
                 playHead.updatePosition (makeStoppedPositionInfo());
-                juce::AudioBuffer<float> silentView (idlePumpBuffer.getArrayOfWritePointers(), innerCh, 64);
+                juce::AudioBuffer<float> silentView (idlePumpBuffer.getArrayOfWritePointers(), innerCh, blockSz);
                 silentView.clear();
                 idlePumpMidi.clear();
                 innerPlugin->processBlock (silentView, idlePumpMidi);
@@ -1377,8 +1420,9 @@ void ARAHostEngine::prepareToPlay (double sampleRate, int samplesPerBlock, int n
 
         const int scratchCh = std::max (2, std::max (innerPlugin->getTotalNumInputChannels(),
                                                      innerPlugin->getTotalNumOutputChannels()));
-        channelAdaptBuffer.setSize (scratchCh, std::max (4096, prepareParams.blockSize * 2), false, true, false);
-        idlePumpBuffer.setSize (scratchCh, 64, false, true, false);
+        const int scratchSamples = std::max (4096, prepareParams.blockSize * 2);
+        channelAdaptBuffer.setSize (scratchCh, scratchSamples, false, true, false);
+        idlePumpBuffer.setSize (scratchCh, scratchSamples, false, true, false);
     }
 }
 

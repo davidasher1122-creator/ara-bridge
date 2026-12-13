@@ -48,9 +48,10 @@ public:
 
     //==========================================================================
     // Bridge UI Controls (Message Thread)
-    const juce::Array<juce::PluginDescription>& getAvailablePlugins();
+    const juce::Array<ARABundleCandidate>& getAvailableBundles();
     void rescanPlugins();
 
+    bool loadARABundle (const juce::File& vst3Bundle, juce::String& errorOut);
     bool loadARAPlugin (const juce::PluginDescription& desc, juce::String& errorOut);
     void unloadARAPlugin();
     bool loadAudioFile (const juce::File& file, juce::String& errorOut);
@@ -87,7 +88,7 @@ private:
 
     ARAHostEngine engine;
 
-    juce::Array<juce::PluginDescription> availablePlugins;
+    juce::Array<ARABundleCandidate> availableBundles;
     bool pluginsScanned = false;
 
     // Host transport telemetry (written on audio thread, read on message thread)

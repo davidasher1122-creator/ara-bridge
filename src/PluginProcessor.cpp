@@ -219,22 +219,41 @@ void ARABridgeProcessor::timerCallback()
         finalizeCaptureOnMessageThread();
 }
 
-const juce::Array<juce::PluginDescription>& ARABridgeProcessor::getAvailablePlugins()
+const juce::Array<ARABundleCandidate>& ARABridgeProcessor::getAvailableBundles()
 {
     if (! pluginsScanned)
     {
-        availablePlugins = ARAHostEngine::scanKnownARAPlugins();
+        availableBundles = ARAHostEngine::discoverKnownARABundles();
         pluginsScanned = true;
     }
-    return availablePlugins;
+    return availableBundles;
 }
 
 void ARABridgeProcessor::rescanPlugins()
 {
-    availablePlugins = ARAHostEngine::scanKnownARAPlugins();
+    availableBundles = ARAHostEngine::discoverKnownARABundles();
     pluginsScanned = true;
     if (onStateChanged)
         onStateChanged();
+}
+
+bool ARABridgeProcessor::loadARABundle (const juce::File& vst3Bundle, juce::String& errorOut)
+{
+    if (onBeforeHostedMutation)
+        onBeforeHostedMutation();
+
+    const bool ok = engine.loadPluginFromBundle (vst3Bundle,
+                                                 currentSampleRate,
+                                                 currentBlockSize,
+                                                 std::max (1, getTotalNumInputChannels()),
+                                                 std::max (1, getTotalNumOutputChannels()),
+                                                 errorOut);
+
+    if (onAfterHostedMutation)
+        onAfterHostedMutation();
+    if (onStateChanged)
+        onStateChanged();
+    return ok;
 }
 
 bool ARABridgeProcessor::loadARAPlugin (const juce::PluginDescription& desc, juce::String& errorOut)

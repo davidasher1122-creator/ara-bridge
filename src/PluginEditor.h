@@ -54,6 +54,8 @@ private:
     std::unique_ptr<juce::AudioProcessorEditor> hostedEditor;
     juce::String lastErrorText;
     juce::int64 lastConsumedInboxSeq = 0;
+    juce::int64 lastInboxModTimeMs = -1;
+    uint64_t pendingRebuildToken = 0;
 
     // Async file chooser (must stay alive while open)
     std::unique_ptr<juce::FileChooser> fileChooser;

@@ -14,21 +14,27 @@ namespace ipc
 
     inline juce::File getAppSupportDir()
     {
-        auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-                       .getChildFile ("Application Support")
-                       .getChildFile ("ARABridge");
-        dir.createDirectory();
+        static const juce::File dir = []
+        {
+            auto d = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                         .getChildFile ("Application Support")
+                         .getChildFile ("ARABridge");
+            d.createDirectory();
+            return d;
+        }();
         return dir;
     }
 
     inline juce::File getInboxFile()
     {
-        return getAppSupportDir().getChildFile ("inbox.xml");
+        static const juce::File f = getAppSupportDir().getChildFile ("inbox.xml");
+        return f;
     }
 
     inline juce::File getHelperHeartbeatFile()
     {
-        return getAppSupportDir().getChildFile ("helper_heartbeat.txt");
+        static const juce::File f = getAppSupportDir().getChildFile ("helper_heartbeat.txt");
+        return f;
     }
 
     inline juce::File getLogFile()
@@ -107,12 +113,17 @@ namespace ipc
         juce::File file;
     };
 
-    inline InboxEntry readInboxAudioFile()
+    inline InboxEntry readInboxAudioFile (juce::int64& lastModTimeMsInOut)
     {
         InboxEntry entry;
         const auto f = getInboxFile();
         if (! f.existsAsFile())
             return entry;
+
+        const auto modMs = f.getLastModificationTime().toMilliseconds();
+        if (modMs == lastModTimeMsInOut)
+            return entry;
+        lastModTimeMsInOut = modMs;
 
         if (auto xml = juce::XmlDocument::parse (f))
         {
@@ -125,6 +136,12 @@ namespace ipc
             }
         }
         return entry;
+    }
+
+    inline InboxEntry readInboxAudioFile()
+    {
+        juce::int64 dummy = -1;
+        return readInboxAudioFile (dummy);
     }
 
     // Build standard MIDI Machine Control (MMC) SysEx messages

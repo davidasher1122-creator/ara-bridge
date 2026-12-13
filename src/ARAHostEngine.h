@@ -14,6 +14,12 @@
 namespace arabridge
 {
 
+struct ARABundleCandidate
+{
+    juce::String displayName;
+    juce::File bundleFile;
+};
+
 struct AudioClipData
 {
     juce::AudioBuffer<float> buffer;
@@ -97,6 +103,8 @@ public:
 
     //==========================================================================
     // Plugin Discovery
+    // Zero-dlopen filesystem discovery (prevents ObjC class collisions between RePitch & VocAlign6Pro!)
+    static juce::Array<ARABundleCandidate> discoverKnownARABundles();
     static juce::Array<juce::PluginDescription> scanKnownARAPlugins();
     static juce::Array<juce::PluginDescription> scanVST3Bundle (const juce::File& vst3Bundle);
 
@@ -108,6 +116,13 @@ public:
 
     //==========================================================================
     // Hosted Plugin Management (call from Message Thread)
+    bool loadPluginFromBundle (const juce::File& vst3Bundle,
+                               double sampleRate,
+                               int blockSize,
+                               int numInputChannels,
+                               int numOutputChannels,
+                               juce::String& errorMessage);
+
     bool loadPlugin (const juce::PluginDescription& description,
                      double sampleRate,
                      int blockSize,
@@ -265,6 +280,7 @@ private:
     std::atomic<double> previewCycleStartSec { 0.0 };
     std::atomic<double> previewCycleDurationSec { 0.0 };
     std::atomic<double> pendingLoopLocateSec { -1.0 };
+    std::atomic<bool> idleContextDirty { false };
 
     // MMC debouncing & cached helper availability (avoid per-click filesystem stat / spam!)
     std::atomic<bool> helperAliveCached { false };
