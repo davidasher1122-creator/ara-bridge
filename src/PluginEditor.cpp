@@ -34,16 +34,19 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     // Ignore any stale inbox file written before this editor opened
     lastConsumedInboxSeq = ipc::readInboxAudioFile (lastInboxModTimeMs).seq;
 
-    // Local preview / MMC Play button
+    // Local preview / MMC Play-Stop toggle button
     playPreviewButton.onClick = [this]
     {
-        if (ipc::isHelperAlive())
+        auto& eng = bridgeProcessor.getEngine();
+        if (eng.isMmcSyncEnabled() && ipc::isHelperAlive())
         {
-            ipc::sendMMCPlay();
+            if (eng.isHostPlaying())
+                ipc::sendMMCStop();
+            else
+                ipc::sendMMCPlay();
         }
         else
         {
-            auto& eng = bridgeProcessor.getEngine();
             eng.setPreviewPlaying (! eng.isPreviewPlaying());
         }
         updateToolbarState();
@@ -84,6 +87,16 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
         updateToolbarState();
     };
     addAndMakeVisible (dryMonitorButton);
+
+    // MMC Logic transport sync toggle (disable anytime to give Logic 100% manual transport control)
+    mmcSyncButton.setTooltip ("Forward Melodyne/RePitch cursor & Spacebar to Logic Pro via MMC");
+    mmcSyncButton.setToggleState (bridgeProcessor.getEngine().isMmcSyncEnabled(), juce::dontSendNotification);
+    mmcSyncButton.onClick = [this]
+    {
+        bridgeProcessor.getEngine().setMmcSyncEnabled (mmcSyncButton.getToggleState());
+        updateToolbarState();
+    };
+    addAndMakeVisible (mmcSyncButton);
 
     // Clear audio button
     clearButton.onClick = [this]
@@ -342,9 +355,9 @@ void ARABridgeEditor::updateToolbarState()
     else
         helperButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff484f58));
 
-    const bool previewing = bridgeProcessor.getEngine().isPreviewPlaying();
-    playPreviewButton.setButtonText (previewing ? "Stop" : "Play");
-    if (previewing)
+    const bool playingNow = bridgeProcessor.getEngine().isPreviewPlaying() || bridgeProcessor.getEngine().isHostPlaying();
+    playPreviewButton.setButtonText (playingNow ? "Stop" : "Play");
+    if (playingNow)
         playPreviewButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff238636));
     else
         playPreviewButton.removeColour (juce::TextButton::buttonColourId);
@@ -475,6 +488,9 @@ void ARABridgeEditor::resized()
     toolbar.removeFromLeft (4);
 
     dryMonitorButton.setBounds (toolbar.removeFromLeft (48));
+    toolbar.removeFromLeft (2);
+
+    mmcSyncButton.setBounds (toolbar.removeFromLeft (54));
     toolbar.removeFromLeft (4);
 
     clearButton.setBounds (toolbar.removeFromLeft (48));
@@ -526,13 +542,16 @@ bool ARABridgeEditor::keyPressed (const juce::KeyPress& key)
 {
     if (key == juce::KeyPress::spaceKey && bridgeProcessor.getEngine().hasAudioClip())
     {
-        if (ipc::isHelperAlive())
+        auto& eng = bridgeProcessor.getEngine();
+        if (eng.isMmcSyncEnabled() && ipc::isHelperAlive())
         {
-            ipc::sendMMCPlay();
+            if (eng.isHostPlaying())
+                ipc::sendMMCStop();
+            else
+                ipc::sendMMCPlay();
         }
         else
         {
-            auto& eng = bridgeProcessor.getEngine();
             eng.setPreviewPlaying (! eng.isPreviewPlaying());
         }
         updateToolbarState();

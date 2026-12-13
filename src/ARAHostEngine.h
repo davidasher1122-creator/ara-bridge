@@ -147,7 +147,11 @@ public:
     void setPreviewPlaying (bool shouldPlay);
     void setPreviewPositionSeconds (double timeSeconds);
     bool isPreviewPlaying() const noexcept { return previewPlaying.load(); }
+    bool isHostPlaying() const noexcept { return hostCurrentlyPlaying.load(); }
     double getPreviewPositionSeconds() const noexcept;
+
+    void setMmcSyncEnabled (bool enabled) noexcept { mmcSyncEnabled.store (enabled); }
+    bool isMmcSyncEnabled() const noexcept { return mmcSyncEnabled.load(); }
 
     // Call periodically on the message thread (e.g. 60Hz) to execute loop wrap MMC locates
     void pumpPendingTransportCommands();
@@ -282,8 +286,11 @@ private:
     std::atomic<double> pendingLoopLocateSec { -1.0 };
     std::atomic<bool> idleContextDirty { false };
 
-    // MMC debouncing & cached helper availability (avoid per-click filesystem stat / spam!)
+    // MMC debouncing, guardrails & cached helper availability
+    std::atomic<bool> mmcSyncEnabled { true };
     std::atomic<bool> helperAliveCached { false };
+    std::atomic<int64_t> lastPlayStartMs { 0 };
+    std::atomic<int64_t> lastStopMs { 0 };
     juce::int64 lastLocateSentMs = 0;
     double lastLocateSentSec = -1.0;
     juce::int64 lastLoopJumpMs = 0;

@@ -46,6 +46,7 @@ private:
     juce::TextButton alignPlayheadButton { "@ Playhead" };
     juce::TextButton captureButton { "Capture" };
     juce::ToggleButton dryMonitorButton { "Dry" };
+    juce::ToggleButton mmcSyncButton { "MMC" };
     juce::TextButton clearButton { "Clear" };
     juce::TextButton helperButton { "Start Helper" };
     juce::Label statusLabel;

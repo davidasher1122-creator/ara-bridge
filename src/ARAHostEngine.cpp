@@ -550,8 +550,16 @@ public:
 
     void requestStartPlayback() noexcept override
     {
-        if (engine.helperAliveCached.load())
+        const auto now = juce::Time::currentTimeMillis();
+
+        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
         {
+            // Never spam MMC PLAY if Logic is already playing or just started
+            if (engine.hostCurrentlyPlaying.load() || (now - engine.lastPlayStartMs.load()) < 250)
+                return;
+
+            engine.lastPlayStartMs.store (now);
+
             if (engine.previewCycleEnabled.load() && engine.previewCycleDurationSec.load() > 0.1)
             {
                 const double cStart = engine.previewCycleStartSec.load();
@@ -562,7 +570,7 @@ public:
             }
             udpSender.sendPlay();
         }
-        else
+        else if (! engine.hostCurrentlyPlaying.load())
         {
             engine.previewPlaying.store (true);
         }
@@ -571,16 +579,35 @@ public:
     void requestStopPlayback() noexcept override
     {
         engine.previewPlaying.store (false);
-        if (engine.helperAliveCached.load())
+
+        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
+        {
+            const auto now = juce::Time::currentTimeMillis();
+            // CRITICAL guardrail: never let RePitch spam MMC STOP while Logic is already stopped
+            // or within 250ms of Logic starting playback (prevents cancelling Logic's Play button!)
+            if (! engine.hostCurrentlyPlaying.load())
+                return;
+            if ((now - engine.lastPlayStartMs.load()) < 250 || (now - engine.lastStopMs.load()) < 200)
+                return;
+
+            engine.lastStopMs.store (now);
             udpSender.sendStop();
+        }
     }
 
     void requestSetPlaybackPosition (ARA::ARATimePosition timePosition) noexcept override
     {
         const double sec = std::max (0.0, timePosition);
+
+        // CRITICAL guardrail: ignore stray seek requests while Logic is actively playing
+        // (RePitch emits these during playback/editing, which snapped Logic's playhead & froze playback!)
+        if (engine.hostCurrentlyPlaying.load())
+            return;
+
         engine.setPreviewPositionSeconds (sec);
         engine.syncStoppedPlayHeadImmediate();
-        if (engine.helperAliveCached.load())
+
+        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
             sendDebouncedLocate (sec, false);
     }
 
@@ -601,7 +628,7 @@ private:
     void sendDebouncedLocate (double sec, bool force) noexcept
     {
         const auto now = juce::Time::currentTimeMillis();
-        if (! force && std::abs (sec - engine.lastLocateSentSec) < 0.003 && (now - engine.lastLocateSentMs) < 100)
+        if (! force && std::abs (sec - engine.lastLocateSentSec) < 0.005 && (now - engine.lastLocateSentMs) < 120)
             return;
 
         engine.lastLocateSentSec = sec;
@@ -1224,7 +1251,8 @@ void ARAHostEngine::pumpPendingTransportCommands()
     }
 
     const double loopJumpSec = pendingLoopLocateSec.exchange (-1.0);
-    if (loopJumpSec >= 0.0 && helperAliveCached.load() && (now - lastLoopJumpMs) > 250)
+    if (loopJumpSec >= 0.0 && mmcSyncEnabled.load() && helperAliveCached.load()
+        && hostCurrentlyPlaying.load() && (now - lastLoopJumpMs) > 500)
     {
         lastLoopJumpMs = now;
         lastLocateSentMs = now;
@@ -1455,10 +1483,15 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
     if (! audioScope.isLocked() || innerPlugin == nullptr || ! araBound.load())
         return false;
 
-    lastRealAudioBlockMs.store (juce::Time::currentTimeMillis());
+    const auto nowMs = juce::Time::currentTimeMillis();
+    lastRealAudioBlockMs.store (nowMs);
 
     const bool hostIsPlaying = hostPosition.hasValue() && hostPosition->getIsPlaying();
-    hostCurrentlyPlaying.store (hostIsPlaying);
+    const bool wasHostPlaying = hostCurrentlyPlaying.exchange (hostIsPlaying);
+    if (hostIsPlaying && ! wasHostPlaying)
+        lastPlayStartMs.store (nowMs);
+    else if (! hostIsPlaying && wasHostPlaying)
+        lastStopMs.store (nowMs);
 
     const int numSamples = buffer.getNumSamples();
     const double sr = prepareParams.sampleRate > 0.0 ? prepareParams.sampleRate : 44100.0;
@@ -1494,22 +1527,20 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
         const double hostSec = (hostSamples >= 0) ? (static_cast<double> (hostSamples) / sr) : 0.0;
         lastHostSeconds.store (hostSec);
 
-        // If the user drew a Loop/Cycle inside Melodyne or RePitch, reflect it & wrap Logic Pro via MMC Locate!
-        if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.1)
+        // If the user drew a Loop/Cycle inside Melodyne or RePitch (and Logic's own yellow Cycle is OFF),
+        // reflect it & wrap Logic Pro cleanly via MMC Locate!
+        if (previewCycleEnabled.load() && previewCycleDurationSec.load() > 0.1 && ! effectivePos.getIsLooping())
         {
             const double cStart = previewCycleStartSec.load();
             const double cEnd = cStart + previewCycleDurationSec.load();
 
-            if (! effectivePos.getIsLooping())
-            {
-                effectivePos.setIsLooping (true);
-                effectivePos.setLoopPoints (juce::AudioPlayHead::LoopPoints {
-                    cStart * (bpm / 60.0),
-                    cEnd * (bpm / 60.0)
-                });
-            }
+            effectivePos.setIsLooping (true);
+            effectivePos.setLoopPoints (juce::AudioPlayHead::LoopPoints {
+                cStart * (bpm / 60.0),
+                cEnd * (bpm / 60.0)
+            });
 
-            if (hostSec >= (cEnd - 0.025) && hostSec < (cEnd + 1.0))
+            if (mmcSyncEnabled.load() && hostSec >= (cEnd - 0.025) && hostSec < (cEnd + 0.5))
                 pendingLoopLocateSec.store (cStart);
         }
 
