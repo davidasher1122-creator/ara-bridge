@@ -133,5 +133,7 @@ add_custom_command(TARGET ARABridgeHelper POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "$<TARGET_BUNDLE_DIR:ARABridgeHelper>"
         "/Applications/ARA Bridge Helper.app"
-    COMMENT "Installing ARA Bridge Helper.app to /Applications/"
+    COMMAND codesign --force --deep --sign - "/Applications/ARA Bridge Helper.app"
+    COMMAND /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/ARA Bridge Helper.app"
+    COMMENT "Installing, signing, and registering ARA Bridge Helper.app in /Applications/"
 )
