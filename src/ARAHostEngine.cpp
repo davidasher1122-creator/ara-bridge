@@ -1037,6 +1037,73 @@ private:
 };
 
 //==============================================================================
+// Background keep-alive pump for Synchro Arts (RePitch):
+// When Logic puts an un-monitored ('I' OFF) track to sleep while stopped, RePitch defers
+// its internal ~225ms CJoinRenderProcess::Join() sync until the next processBlock() — which
+// trips Logic's System Overload if it fires on the first block of playback!
+// Pumping one silent block every ~120ms on a background thread ONLY while Logic's track is
+// asleep (>350ms) lets RePitch finish syncing off the UI & real-time threads with ~0% CPU.
+class ARAHostEngine::BackgroundKeepAliveThread final : public juce::Thread
+{
+public:
+    explicit BackgroundKeepAliveThread (ARAHostEngine& eng)
+        : juce::Thread ("ARABridgeKeepAlive"), engine (eng)
+    {
+        startThread (juce::Thread::Priority::low);
+    }
+
+    ~BackgroundKeepAliveThread() override
+    {
+        signalThreadShouldExit();
+        stopThread (1500);
+    }
+
+    void run() override
+    {
+        juce::AudioBuffer<float> silentBuf (2, 512);
+        juce::MidiBuffer silentMidi;
+
+        while (! threadShouldExit())
+        {
+            wait (120);
+            if (threadShouldExit())
+                break;
+
+            if (! engine.araBound.load() || ! engine.hasActiveAudio.load())
+                continue;
+            if (engine.hostCurrentlyPlaying.load() || engine.previewPlaying.load())
+                continue;
+
+            const auto now = juce::Time::currentTimeMillis();
+            if ((now - engine.lastRealAudioBlockMs.load()) <= 350)
+                continue;
+
+            const juce::SpinLock::ScopedTryLockType audioScope (engine.audioProcessLock);
+            if (! audioScope.isLocked() || engine.innerPlugin == nullptr || ! engine.prepareParams.prepared)
+                continue;
+
+            const int innerCh = std::max (engine.innerPlugin->getTotalNumInputChannels(),
+                                          engine.innerPlugin->getTotalNumOutputChannels());
+            const int blockSz = juce::jlimit (64, 512, engine.prepareParams.blockSize);
+            if (innerCh <= 0)
+                continue;
+
+            if (silentBuf.getNumChannels() < innerCh || silentBuf.getNumSamples() < blockSz)
+                silentBuf.setSize (innerCh, blockSz, false, true, false);
+
+            engine.playHead.updatePosition (engine.makeStoppedPositionInfo());
+            juce::AudioBuffer<float> view (silentBuf.getArrayOfWritePointers(), innerCh, blockSz);
+            view.clear();
+            silentMidi.clear();
+            engine.innerPlugin->processBlock (view, silentMidi);
+        }
+    }
+
+private:
+    ARAHostEngine& engine;
+};
+
+//==============================================================================
 // ARAHostEngine Implementation
 //==============================================================================
 
@@ -1413,11 +1480,15 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
     helperAliveCached.store (ipc::isHelperAlive());
 
     loadedDescription = description;
-    // Only Celemony Melodyne needs a 1-shot stopped ProcessContext push to redraw its ruler cursor while Logic's track sleeps.
-    // Synchro Arts (RePitch / VocAlign) synchronize processBlock() with worker threads and MUST NEVER be pumped on the message thread!
+    // Only Celemony Melodyne needs a 1-shot stopped ProcessContext push on the message thread.
+    // RePitch uses a low-priority background keep-alive thread while Logic's track is asleep (>350ms)
+    // so RePitch finishes its ~225ms post-edit sync off the UI & real-time audio threads!
     allowIdleMessageThreadPump.store (description.name.containsIgnoreCase ("Melodyne"));
     araBound.store (true);
     statusText = "ARA2 Active: " + description.name;
+
+    if (description.name.containsIgnoreCase ("RePitch"))
+        keepAliveThread = std::make_unique<BackgroundKeepAliveThread> (*this);
 
     // If a clip was already loaded before switching plugins, attach it now
     if (currentClip != nullptr && currentClip->isValid())
@@ -1472,6 +1543,9 @@ void ARAHostEngine::detachAndDestroyContextLocked()
 
 void ARAHostEngine::unloadPlugin()
 {
+    // Stop background keep-alive thread BEFORE acquiring audioProcessLock (prevents deadlock!)
+    keepAliveThread.reset();
+
     const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
     const std::lock_guard<std::mutex> lock (configMutex);
 
@@ -1744,6 +1818,22 @@ void ARAHostEngine::pumpPendingTransportCommands()
     {
         lastHeartbeatCheckMs = now;
         helperAliveCached.store (ipc::isHelperAlive());
+
+        const auto maxUs = diagMaxBlockUs.exchange (0);
+        const auto over2 = diagOver2MsCount.exchange (0);
+        const auto misses = diagTryLockMissCount.exchange (0);
+        const auto blks = diagBlockCount.exchange (0);
+        const auto blkSz = diagLastBlockSize.load();
+        if (over2 > 0 || misses > 0)
+        {
+            const std::lock_guard<std::mutex> lock (configMutex);
+            ipc::appendLog ("[Perf] " + loadedDescription.name
+                            + ": blks=" + juce::String (blks)
+                            + " max=" + juce::String (static_cast<double> (maxUs) / 1000.0, 2) + "ms"
+                            + " (>2ms=" + juce::String (over2)
+                            + " lockMiss=" + juce::String (misses)
+                            + " blkSz=" + juce::String (blkSz) + ")");
+        }
     }
 
     const double loopJumpSec = pendingLoopLocateSec.exchange (-1.0);
@@ -2102,7 +2192,12 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
                                   const juce::Optional<juce::AudioPlayHead::PositionInfo>& hostPosition)
 {
     const juce::SpinLock::ScopedTryLockType audioScope (audioProcessLock);
-    if (! audioScope.isLocked() || innerPlugin == nullptr || ! araBound.load())
+    if (! audioScope.isLocked())
+    {
+        diagTryLockMissCount.fetch_add (1);
+        return false;
+    }
+    if (innerPlugin == nullptr || ! araBound.load())
         return false;
 
     const auto nowMs = juce::Time::currentTimeMillis();
@@ -2250,26 +2345,37 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
         return false;
 
     // Clear input before ARA playback rendering so we only hear the tuned ARA output (no dry double-bleed)
+    const auto tStart = juce::Time::getHighResolutionTicks();
     if (hostChannels == innerChannels)
     {
         buffer.clear();
         innerPlugin->processBlock (buffer, midiMessages);
-        return true;
     }
-
-    // Channel count adaptation (e.g. Logic Mono track <-> Stereo VST3 ARA plugin) using pre-allocated buffer (zero malloc!)
-    if (channelAdaptBuffer.getNumChannels() < innerChannels || channelAdaptBuffer.getNumSamples() < numSamples)
-        return false;
-
-    juce::AudioBuffer<float> adaptedView (channelAdaptBuffer.getArrayOfWritePointers(), innerChannels, numSamples);
-    adaptedView.clear();
-    innerPlugin->processBlock (adaptedView, midiMessages);
-
-    for (int ch = 0; ch < hostChannels; ++ch)
+    else
     {
-        const int srcCh = std::min (ch, innerChannels - 1);
-        buffer.copyFrom (ch, 0, adaptedView, srcCh, 0, numSamples);
+        // Channel count adaptation (e.g. Logic Mono track <-> Stereo VST3 ARA plugin) using pre-allocated buffer (zero malloc!)
+        if (channelAdaptBuffer.getNumChannels() < innerChannels || channelAdaptBuffer.getNumSamples() < numSamples)
+            return false;
+
+        juce::AudioBuffer<float> adaptedView (channelAdaptBuffer.getArrayOfWritePointers(), innerChannels, numSamples);
+        adaptedView.clear();
+        innerPlugin->processBlock (adaptedView, midiMessages);
+
+        for (int ch = 0; ch < hostChannels; ++ch)
+        {
+            const int srcCh = std::min (ch, innerChannels - 1);
+            buffer.copyFrom (ch, 0, adaptedView, srcCh, 0, numSamples);
+        }
     }
+
+    const int64_t elapsedUs = static_cast<int64_t> (
+        juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - tStart) * 1000000.0);
+    diagBlockCount.fetch_add (1);
+    diagLastBlockSize.store (numSamples);
+    auto prevMax = diagMaxBlockUs.load();
+    while (elapsedUs > prevMax && ! diagMaxBlockUs.compare_exchange_weak (prevMax, elapsedUs)) {}
+    if (elapsedUs > 2000)
+        diagOver2MsCount.fetch_add (1);
 
     return true;
 }

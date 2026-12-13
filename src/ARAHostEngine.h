@@ -228,6 +228,7 @@ private:
     struct ARATrackContext;
 
     class ScopedPluginDeactivator;
+    class BackgroundKeepAliveThread;
 
     static juce::String& getDummyErrorString()
     {
@@ -295,6 +296,7 @@ private:
     juce::AudioBuffer<float> channelAdaptBuffer;
     juce::AudioBuffer<float> idlePumpBuffer;
     juce::MidiBuffer idlePumpMidi;
+    std::unique_ptr<BackgroundKeepAliveThread> keepAliveThread;
 
     // Local ARA preview & Logic MMC loop transport state
     std::atomic<bool> previewPlaying { false };
@@ -320,6 +322,13 @@ private:
     juce::int64 lastLocateSentMs = 0;
     double lastLocateSentSec = -1.0;
     juce::int64 lastLoopJumpMs = 0;
+
+    // Lock-free audio-thread perf diagnostics (flushed 1x/sec on message thread)
+    std::atomic<int64_t> diagMaxBlockUs { 0 };
+    std::atomic<int> diagOver2MsCount { 0 };
+    std::atomic<int> diagTryLockMissCount { 0 };
+    std::atomic<int> diagBlockCount { 0 };
+    std::atomic<int> diagLastBlockSize { 0 };
 };
 
 } // namespace arabridge
