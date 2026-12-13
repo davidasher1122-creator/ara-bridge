@@ -155,9 +155,9 @@ public:
 
         infoLabel.setText (
             "1. Logic Pro -> Settings -> Audio -> Audio File Editor -> External Sample Editor: select 'ARA Bridge Helper.app'\n"
-            "   (Then click any vocal region in Logic and press Shift+W to load it straight into ARA Bridge!)\n"
+            "   (Click any vocal region in Logic and press Shift+W to load it straight into ARA Bridge!)\n"
             "2. Logic Pro -> File -> Project Settings -> Synchronization -> MIDI -> enable 'Listen to MMC Input'\n"
-            "   (Then clicking the ruler or pressing Spacebar in Melodyne / RePitch moves & plays Logic Pro directly!)",
+            "   (Closing this window keeps Helper running in the background for MMC & Shift+W. Press Cmd+Q to quit.)",
             juce::dontSendNotification);
         infoLabel.setFont (juce::FontOptions (12.0f));
         infoLabel.setColour (juce::Label::textColourId, juce::Colour (0xffb6c2cf));
@@ -215,6 +215,9 @@ public:
 
         arabridge::ipc::writeInboxAudioFile (file);
         appendLogLine ("Shift+W -> Sent to ARA Bridge: " + file.getFileName());
+
+        // Immediately hide Helper so Logic Pro stays frontmost and ARA Bridge loads the audio seamlessly
+        juce::Timer::callAfterDelay (30, [] { juce::Process::hide(); });
     }
 
     void paint (juce::Graphics& g) override
@@ -290,7 +293,9 @@ public:
 
     void closeButtonPressed() override
     {
-        juce::JUCEApplication::getInstance()->systemRequestedQuit();
+        // Hide instead of quitting so CoreMIDI MMC transport & Shift+W stay alive!
+        // Use Cmd+Q to quit ARA Bridge Helper completely.
+        juce::Process::hide();
     }
 
     HelperMainComponent* getMainComponent() noexcept { return mainComp; }

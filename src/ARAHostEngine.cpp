@@ -1257,8 +1257,7 @@ void ARAHostEngine::pumpPendingTransportCommands()
         lastLoopJumpMs = now;
         lastLocateSentMs = now;
         lastLocateSentSec = loopJumpSec;
-        lastPlayStartMs.store (now + 80); // protect loop restart from stray plugin stop events
-        ipc::sendMMCLoopWrap (loopJumpSec);
+        ipc::sendMMCLocate (loopJumpSec);
     }
 
     // One-shot ProcessContext push ONLY when user clicked ruler / changed loop while Logic's track is asleep (>300ms).
