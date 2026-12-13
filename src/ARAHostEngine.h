@@ -271,6 +271,13 @@ private:
     juce::String statusText { "No ARA plugin loaded" };
     std::shared_ptr<AudioClipData> currentClip;
 
+    // Preserved archive safety net: RePitch defers hydrating its restored AudioModification until
+    // its VST3 editor view attaches ("Ara mode has been set"). If Logic saves BEFORE the user opens
+    // the RePitch window, keep the restored archive intact so Cmd+S can never overwrite it with a 21 KB stub.
+    juce::MemoryBlock preservedRestoredArchive;
+    juce::String preservedRestoredDocID;
+    bool editorOpenedSinceRestore = false;
+
     // Multi-track shared document identity
     std::atomic<bool> sharedDocumentMode { true };
     std::atomic<int> trackNumber { 1 };

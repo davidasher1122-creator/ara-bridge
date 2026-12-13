@@ -37,7 +37,7 @@ class ARAHostEngine::BufferAudioSource
 public:
     using Converter = juce::ARAHostModel::ConversionFunctions<BufferAudioSource*, ARA::ARAAudioSourceHostRef>;
 
-    BufferAudioSource (ARA::Host::DocumentController& dc, std::shared_ptr<AudioClipData> clipIn)
+    BufferAudioSource (ARA::Host::DocumentController& dc, std::shared_ptr<AudioClipData> clipIn, bool enableAccessImmediately = true)
         : clip (std::move (clipIn)),
           nameUtf8 (clip->name.isNotEmpty() ? clip->name.toStdString() : "AudioSource"),
           persistentIdUtf8 (clip->audioSourcePersistentID.isNotEmpty()
@@ -45,12 +45,18 @@ public:
                                 : makeUniquePersistentID ("src").toStdString()),
           audioSource (Converter::toHostRef (this), dc, buildProperties())
     {
-        audioSource.enableAudioSourceSamplesAccess (true);
+        if (enableAccessImmediately)
+            audioSource.enableAudioSourceSamplesAccess (true);
     }
 
     ~BufferAudioSource()
     {
         audioSource.enableAudioSourceSamplesAccess (false);
+    }
+
+    void enableSamplesAccess (bool enable)
+    {
+        audioSource.enableAudioSourceSamplesAccess (enable);
     }
 
     bool readAudioSamples (float* const* buffers, int64_t startSample, int64_t numSamples) const noexcept
@@ -989,14 +995,15 @@ struct ARAHostEngine::ARATrackContext
     ARATrackContext (ARA::Host::DocumentController& dc,
                      MusicalContextObj& sharedMusicalContext,
                      std::shared_ptr<AudioClipData> clipIn,
-                     int trackNum)
+                     int trackNum,
+                     bool enableAccessImmediately = true)
         : clip (std::move (clipIn)),
           regionSequence (dc,
                           sharedMusicalContext,
                           "T" + juce::String (trackNum) + ": " + (clip->name.isNotEmpty() ? clip->name : "Vocal"),
                           static_cast<ARA::ARAInt32> (std::max (0, trackNum - 1)),
                           SharedARADocument::colorForTrack (trackNum)),
-          audioSource (dc, clip),
+          audioSource (dc, clip, enableAccessImmediately),
           audioModification (dc, audioSource),
           playbackRegion (dc, regionSequence, audioModification, audioSource)
     {
@@ -1728,6 +1735,7 @@ std::unique_ptr<juce::AudioProcessorEditor> ARAHostEngine::createHostedEditor()
 void ARAHostEngine::notifyHostedEditorAttached()
 {
     const std::lock_guard<std::mutex> lock (configMutex);
+    editorOpenedSinceRestore = true;
     notifyEditorViewSelectionLocked();
 }
 
@@ -1899,6 +1907,19 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
     const bool hasArchive = (araArchiveToRestore != nullptr && araArchiveToRestore->getSize() > 0);
     const bool useARA2Persistency = dc.supportsPartialPersistency();
 
+    if (hasArchive)
+    {
+        preservedRestoredArchive = *araArchiveToRestore;
+        preservedRestoredDocID = archiveDocID.isNotEmpty() ? archiveDocID : documentArchiveID;
+        editorOpenedSinceRestore = false;
+    }
+    else
+    {
+        preservedRestoredArchive.reset();
+        preservedRestoredDocID.clear();
+        editorOpenedSinceRestore = true;
+    }
+
     ArchivingController::ReaderContext readerCtx;
     readerCtx.data = araArchiveToRestore;
     readerCtx.documentArchiveID = (archiveDocID.isNotEmpty() ? archiveDocID : documentArchiveID).toStdString();
@@ -1921,83 +1942,115 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
         }
         else
         {
-            // ARA 2 edit cycle: attach regions to renderers BEFORE endEditing() so attached UI sees a consistent graph!
-            const juce::ARAEditGuard editGuard (dc);
-            araContext = std::make_unique<ARATrackContext> (dc, *sharedDoc->musicalContext, currentClip, tNum);
-
-            // Register this track's persistent IDs & refs BEFORE restoring so ARARestoreObjectsFilter includes ALL tracks!
-            SharedARADocument::TrackRefs refs;
-            refs.trackNumber = tNum;
-            refs.clipName = currentClip->name;
-            refs.sourcePersistentIdUtf8 = currentClip->audioSourcePersistentID.toStdString();
-            refs.modPersistentIdUtf8 = currentClip->audioModificationPersistentID.toStdString();
-            refs.sourceRef = araContext->audioSource.getPluginRef();
-            refs.modRef = araContext->audioModification.getModification().getPluginRef();
-            refs.playbackRegionRef = araContext->playbackRegion.getPlaybackRegion().getPluginRef();
-            refs.regionSequenceRef = araContext->regionSequence.getPluginRef();
-            refs.startSec = currentClip->startInPlaybackTime;
-            refs.durationSec = currentClip->getDurationSeconds();
-            sharedDoc->activeTrackRefs[this] = std::move (refs);
-
-            auto& region = araContext->playbackRegion.getPlaybackRegion();
-            playbackRenderer.add (region);
-            editorRenderer.add (region);
-
-            if (hasArchive && useARA2Persistency)
+            const bool isVocAlignShared = sharedDocumentMode.load() && loadedDescription.name.containsIgnoreCase ("VocAlign");
             {
-                const bool needsCoalescedMultiTrackRestore =
-                    sharedDocumentMode.load() && loadedDescription.name.containsIgnoreCase ("VocAlign");
+                // ARA 2 edit cycle: create objects, restore archive BEFORE enableAudioSourceSamplesAccess(true) & BEFORE endEditing()!
+                const juce::ARAEditGuard editGuard (dc);
+                araContext = std::make_unique<ARATrackContext> (dc, *sharedDoc->musicalContext, currentClip, tNum, false);
 
-                if (needsCoalescedMultiTrackRestore)
+                // Register this track's persistent IDs & refs BEFORE restoring so ARARestoreObjectsFilter includes ALL tracks!
+                SharedARADocument::TrackRefs refs;
+                refs.trackNumber = tNum;
+                refs.clipName = currentClip->name;
+                refs.sourcePersistentIdUtf8 = currentClip->audioSourcePersistentID.toStdString();
+                refs.modPersistentIdUtf8 = currentClip->audioModificationPersistentID.toStdString();
+                refs.sourceRef = araContext->audioSource.getPluginRef();
+                refs.modRef = araContext->audioModification.getModification().getPluginRef();
+                refs.playbackRegionRef = araContext->playbackRegion.getPlaybackRegion().getPluginRef();
+                refs.regionSequenceRef = araContext->regionSequence.getPluginRef();
+                refs.startSec = currentClip->startInPlaybackTime;
+                refs.durationSec = currentClip->getDurationSeconds();
+                sharedDoc->activeTrackRefs[this] = std::move (refs);
+
+                if (hasArchive && useARA2Persistency && ! isVocAlignShared)
                 {
-                    // Coalesce multi-track VocAlign restore: wait 150ms so Guide (T1) & Dub (T2) both finish
-                    // creating their AudioSources & AudioModifications BEFORE restoring cross-track documentData!
-                    if (araArchiveToRestore->getSize() >= sharedDoc->pendingRestoreArchive.getSize())
+                    const std::string sId = currentClip->audioSourcePersistentID.toStdString();
+                    const std::string mId = currentClip->audioModificationPersistentID.toStdString();
+                    const ARA::ARAPersistentID sArr[1] = { sId.c_str() };
+                    const ARA::ARAPersistentID mArr[1] = { mId.c_str() };
+
+                    if (loadedDescription.name.containsIgnoreCase ("RePitch"))
                     {
-                        sharedDoc->pendingRestoreArchive = *araArchiveToRestore;
-                        sharedDoc->pendingRestoreDocID = archiveDocID;
+                        // RePitch ARA2 quirk: calling restoreObjectsFromArchive() with BOTH documentData=true
+                        // AND audioModificationIDs causes RePitch to return true immediately without reading
+                        // a single byte! Splitting into 2 passes inside the same ARAEditGuard:
+                        //   Pass 1: documentData=true (scales, tuning grid, session settings)
+                        //   Pass 2: documentData=false + source/mod IDs (all pitch blobs & edits)
+                        // restores 100% byte-for-byte!
+                        ARA::ARARestoreObjectsFilter fDoc {};
+                        fDoc.structSize = ARA::kARARestoreObjectsFilterMinSize;
+                        fDoc.documentData = ARA::kARATrue;
+                        const bool okDoc = dc.restoreObjectsFromArchive (readerRef, &fDoc);
+
+                        ARA::ARARestoreObjectsFilter fMod {};
+                        fMod.structSize = ARA::kARARestoreObjectsFilterMinSize;
+                        fMod.documentData = ARA::kARAFalse;
+                        fMod.audioSourceIDsCount = 1;
+                        fMod.audioSourceArchiveIDs = sArr;
+                        fMod.audioModificationIDsCount = 1;
+                        fMod.audioModificationArchiveIDs = mArr;
+                        const bool okMod = dc.restoreObjectsFromArchive (readerRef, &fMod);
+
+                        restoreOk = okDoc && okMod;
                     }
-                    const uint64_t token = ++sharedDoc->pendingRestoreToken;
-                    std::weak_ptr<SharedARADocument> weakDoc (sharedDoc);
-                    juce::Timer::callAfterDelay (150, [weakDoc, token]
+                    else
                     {
-                        if (auto lockedDoc = weakDoc.lock())
+                        std::vector<ARA::ARAPersistentID> srcIDs;
+                        std::vector<ARA::ARAPersistentID> modIDs;
+                        for (const auto& [engPtr, tr] : sharedDoc->activeTrackRefs)
                         {
-                            const std::lock_guard<std::mutex> l (lockedDoc->docMutex);
-                            if (lockedDoc->pendingRestoreToken.load() == token)
-                                lockedDoc->applyPendingArchiveRestoreLocked();
+                            if (! tr.sourcePersistentIdUtf8.empty())
+                                srcIDs.push_back (tr.sourcePersistentIdUtf8.c_str());
+                            if (! tr.modPersistentIdUtf8.empty())
+                                modIDs.push_back (tr.modPersistentIdUtf8.c_str());
                         }
-                    });
-                }
-                else
-                {
-                    // Restore IMMEDIATELY inside the creation ARAEditGuard (before endEditing() triggers scratch analysis!)
-                    std::vector<ARA::ARAPersistentID> srcIDs;
-                    std::vector<ARA::ARAPersistentID> modIDs;
-                    for (const auto& [engPtr, tr] : sharedDoc->activeTrackRefs)
-                    {
-                        if (! tr.sourcePersistentIdUtf8.empty())
-                            srcIDs.push_back (tr.sourcePersistentIdUtf8.c_str());
-                        if (! tr.modPersistentIdUtf8.empty())
-                            modIDs.push_back (tr.modPersistentIdUtf8.c_str());
+
+                        ARA::ARARestoreObjectsFilter restoreFilter {};
+                        restoreFilter.structSize = ARA::kARARestoreObjectsFilterMinSize;
+                        restoreFilter.documentData = ARA::kARATrue;
+                        restoreFilter.audioSourceIDsCount = srcIDs.size();
+                        restoreFilter.audioSourceArchiveIDs = srcIDs.empty() ? nullptr : srcIDs.data();
+                        restoreFilter.audioModificationIDsCount = modIDs.size();
+                        restoreFilter.audioModificationArchiveIDs = modIDs.empty() ? nullptr : modIDs.data();
+
+                        restoreOk = dc.restoreObjectsFromArchive (readerRef, &restoreFilter);
+                        if (! restoreOk)
+                            restoreOk = dc.restoreObjectsFromArchive (readerRef, nullptr);
                     }
-
-                    ARA::ARARestoreObjectsFilter restoreFilter {};
-                    restoreFilter.structSize = ARA::kARARestoreObjectsFilterMinSize;
-                    restoreFilter.documentData = ARA::kARATrue;
-                    restoreFilter.audioSourceIDsCount = srcIDs.size();
-                    restoreFilter.audioSourceArchiveIDs = srcIDs.empty() ? nullptr : srcIDs.data();
-                    restoreFilter.audioSourceCurrentIDs = nullptr;
-                    restoreFilter.audioModificationIDsCount = modIDs.size();
-                    restoreFilter.audioModificationArchiveIDs = modIDs.empty() ? nullptr : modIDs.data();
-                    restoreFilter.audioModificationCurrentIDs = nullptr;
-
-                    restoreOk = dc.restoreObjectsFromArchive (readerRef, &restoreFilter);
-                    if (! restoreOk)
-                        restoreOk = dc.restoreObjectsFromArchive (readerRef, nullptr);
                 }
+
+                auto& region = araContext->playbackRegion.getPlaybackRegion();
+                playbackRenderer.add (region);
+                editorRenderer.add (region);
             }
+
+            // Enable sample access AFTER editGuard exited (per ARA2 spec!)
+            if (araContext != nullptr)
+                araContext->audioSource.enableSamplesAccess (true);
         }
+    }
+
+    if (hasArchive && useARA2Persistency && araContext != nullptr
+        && sharedDocumentMode.load() && loadedDescription.name.containsIgnoreCase ("VocAlign"))
+    {
+        // Coalesce multi-track VocAlign restore: wait 150ms so Guide (T1) & Dub (T2) both finish
+        // creating their AudioSources & AudioModifications BEFORE restoring cross-track documentData!
+        if (araArchiveToRestore->getSize() >= sharedDoc->pendingRestoreArchive.getSize())
+        {
+            sharedDoc->pendingRestoreArchive = *araArchiveToRestore;
+            sharedDoc->pendingRestoreDocID = archiveDocID;
+        }
+        const uint64_t token = ++sharedDoc->pendingRestoreToken;
+        std::weak_ptr<SharedARADocument> weakDoc (sharedDoc);
+        juce::Timer::callAfterDelay (150, [weakDoc, token]
+        {
+            if (auto lockedDoc = weakDoc.lock())
+            {
+                const std::lock_guard<std::mutex> l (lockedDoc->docMutex);
+                if (lockedDoc->pendingRestoreToken.load() == token)
+                    lockedDoc->applyPendingArchiveRestoreLocked();
+            }
+        });
     }
 
     if (araContext != nullptr)
@@ -2063,6 +2116,9 @@ void ARAHostEngine::clearAudioClip()
     const std::lock_guard<std::mutex> lock (configMutex);
     detachAndDestroyContextLocked();
     currentClip.reset();
+    preservedRestoredArchive.reset();
+    preservedRestoredDocID.clear();
+    editorOpenedSinceRestore = true;
 }
 
 std::shared_ptr<AudioClipData> ARAHostEngine::getAudioClip() const
@@ -2485,7 +2541,19 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
             stored = dc.storeDocumentToArchive (writerRef);
         }
 
-        if (stored && archiveData.getSize() > 0)
+        // Safety net for RePitch: RePitch defers hydrating its restored AudioModification until
+        // its editor view attaches ("Ara mode has been set"). If Logic saves BEFORE the user ever
+        // opens the RePitch window, preserve the restored archive rather than overwriting with a 21 KB stub!
+        if (loadedDescription.name.containsIgnoreCase ("RePitch")
+            && ! editorOpenedSinceRestore
+            && preservedRestoredArchive.getSize() > archiveData.getSize())
+        {
+            auto* araEl = parentXml.createNewChildElement ("ARAArchive");
+            araEl->setAttribute ("documentArchiveID",
+                                 preservedRestoredDocID.isNotEmpty() ? preservedRestoredDocID : documentArchiveID);
+            araEl->addTextElement (preservedRestoredArchive.toBase64Encoding());
+        }
+        else if (stored && archiveData.getSize() > 0)
         {
             auto* araEl = parentXml.createNewChildElement ("ARAArchive");
             araEl->setAttribute ("documentArchiveID", documentArchiveID);

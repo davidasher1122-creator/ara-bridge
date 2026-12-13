@@ -8,6 +8,95 @@ int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
 
+    if (argc == 3 && juce::String (argv[1]) == "--replay-one")
+    {
+        auto xml1 = juce::XmlDocument::parse (juce::File (argv[2]));
+        if (xml1 == nullptr)
+        {
+            std::cerr << "Failed to parse replay XML" << std::endl;
+            return 1;
+        }
+        arabridge::ARAHostEngine e1;
+        juce::String err1;
+        std::cout << "Replaying single instance: " << argv[2] << std::endl;
+        auto* inAra = xml1->getChildByName ("ARAArchive");
+        std::cout << "  Input ARAArchive b64 len=" << (inAra != nullptr ? inAra->getAllSubText().length() : 0) << std::endl;
+
+        bool ok1 = e1.restoreStateFromXml (*xml1, 44100.0, 512, 1, 1, err1);
+        std::cout << "  restoreStateFromXml ok=" << ok1 << " err=" << err1 << std::endl;
+
+        juce::XmlElement reSavedBefore ("ReSavedBefore");
+        e1.saveStateToXml (reSavedBefore);
+        auto* araBefore = reSavedBefore.getChildByName ("ARAArchive");
+        std::cout << "  Re-saved ARAArchive (pre-UI safety net) b64 len=" << (araBefore != nullptr ? araBefore->getAllSubText().length() : 0) << std::endl;
+
+        auto ed1 = e1.createHostedEditor();
+        struct TestWin final : public juce::DocumentWindow
+        {
+            TestWin() : juce::DocumentWindow ("RePitchTest", juce::Colours::black, 0) {}
+        };
+        std::unique_ptr<TestWin> win;
+        if (ed1 != nullptr)
+        {
+            win = std::make_unique<TestWin>();
+            win->setContentNonOwned (ed1.get(), true);
+            win->centreWithSize (900, 600);
+            win->setVisible (true);
+        }
+        e1.notifyHostedEditorAttached();
+        for (int s = 0; s < 5; ++s)
+        {
+            CFRunLoopRunInMode (kCFRunLoopDefaultMode, 1.0, false);
+            juce::XmlElement chk ("Chk");
+            e1.saveStateToXml (chk);
+            auto* a = chk.getChildByName ("ARAArchive");
+            std::cout << "  [t=" << (s + 1) << "s with NSWindow] Re-saved ARAArchive b64 len="
+                      << (a != nullptr ? a->getAllSubText().length() : 0) << std::endl;
+        }
+
+        auto clip = e1.getAudioClip();
+        juce::AudioBuffer<float> b1 (1, 512);
+        juce::MidiBuffer m1;
+        float pk1 = 0.0f;
+        float maxDiff = 0.0f;
+        float rawPk = 0.0f;
+        const double clipStart = clip != nullptr ? clip->startInPlaybackTime : 0.0;
+        const int64_t startSample = static_cast<int64_t> (std::llround (clipStart * 44100.0));
+        // Scan entire vocal section (52s..68s of LV double_bip.wav, or whole clip if shorter)
+        const int64_t probeOffset = (clip != nullptr && clip->buffer.getNumSamples() > 44100 * 55) ? 44100 * 52 : 0;
+        const int totalBlks = (clip != nullptr) ? static_cast<int> (std::min<int64_t> (1400, (clip->buffer.getNumSamples() - probeOffset) / 512)) : 100;
+        for (int blk = 0; blk < totalBlks; ++blk)
+        {
+            juce::AudioPlayHead::PositionInfo pos;
+            pos.setIsPlaying (true);
+            pos.setBpm (120.0);
+            pos.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            const int64_t smp = startSample + probeOffset + blk * 512;
+            pos.setTimeInSamples (smp);
+            pos.setTimeInSeconds (static_cast<double> (smp) / 44100.0);
+            b1.clear();
+            e1.processBlock (b1, m1, pos);
+            pk1 = std::max (pk1, b1.getMagnitude (0, 512));
+            if (clip != nullptr)
+            {
+                const int clipIdx = static_cast<int> (probeOffset + blk * 512);
+                for (int i = 0; i < 512 && (clipIdx + i) < clip->buffer.getNumSamples(); ++i)
+                {
+                    const float raw = clip->buffer.getSample (0, clipIdx + i);
+                    rawPk = std::max (rawPk, std::abs (raw));
+                    maxDiff = std::max (maxDiff, std::abs (b1.getSample (0, i) - raw));
+                }
+            }
+        }
+        std::cout << "  Render check @clipStart+" << (probeOffset / 44100.0) << "s: outPeak=" << pk1
+                  << " rawPeak=" << rawPk << " maxDiffVsRaw=" << maxDiff << std::endl;
+        std::system ("ls -la ~/Music/RePitchVst3/AraAudioCache/\"$(ls -t ~/Music/RePitchVst3/AraAudioCache/ | head -n 1)\" 2>/dev/null");
+        win.reset();
+        ed1.reset();
+        e1.unloadPlugin();
+        return ok1 ? 0 : 1;
+    }
+
     if (argc == 4 && juce::String (argv[1]) == "--replay")
     {
         auto xml1 = juce::XmlDocument::parse (juce::File (argv[2]));
