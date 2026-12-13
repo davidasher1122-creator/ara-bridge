@@ -171,6 +171,7 @@ public:
     std::vector<SharedTrackInfo> getSharedTrackList() const;
     int getSelectedTrackNumber() const;
     void selectTrackInSharedDocument (int targetTrackNumber);
+    bool hasPendingArchiveRestore() const;
     bool flushPendingArchiveRestore();
     juce::String getDebugRoleSummary() const;
 
@@ -312,8 +313,10 @@ private:
     // MMC debouncing, guardrails & cached helper availability
     std::atomic<bool> mmcSyncEnabled { true };
     std::atomic<bool> helperAliveCached { false };
+    std::atomic<bool> allowIdleMessageThreadPump { false };
     std::atomic<int64_t> lastPlayStartMs { 0 };
     std::atomic<int64_t> lastStopMs { 0 };
+    juce::int64 lastHeartbeatCheckMs = 0;
     juce::int64 lastLocateSentMs = 0;
     double lastLocateSentSec = -1.0;
     juce::int64 lastLoopJumpMs = 0;

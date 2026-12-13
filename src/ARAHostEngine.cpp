@@ -1411,6 +1411,9 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
     helperAliveCached.store (ipc::isHelperAlive());
 
     loadedDescription = description;
+    // Only Celemony Melodyne needs a 1-shot stopped ProcessContext push to redraw its ruler cursor while Logic's track sleeps.
+    // Synchro Arts (RePitch / VocAlign) synchronize processBlock() with worker threads and MUST NEVER be pumped on the message thread!
+    allowIdleMessageThreadPump.store (description.name.containsIgnoreCase ("Melodyne"));
     araBound.store (true);
     statusText = "ARA2 Active: " + description.name;
 
@@ -1564,6 +1567,20 @@ void ARAHostEngine::selectTrackInSharedDocument (int targetTrackNumber)
     doc->broadcastSelectionLocked (targetTrackNumber);
 }
 
+bool ARAHostEngine::hasPendingArchiveRestore() const
+{
+    std::shared_ptr<SharedARADocument> doc;
+    {
+        const std::lock_guard<std::mutex> lock (configMutex);
+        doc = sharedDoc;
+    }
+    if (doc == nullptr)
+        return false;
+
+    const std::lock_guard<std::mutex> docLock (doc->docMutex);
+    return doc->pendingRestoreArchive.getSize() > 0;
+}
+
 bool ARAHostEngine::flushPendingArchiveRestore()
 {
     std::shared_ptr<SharedARADocument> doc;
@@ -1710,7 +1727,6 @@ void ARAHostEngine::syncStoppedPlayHeadImmediate() noexcept
 
 void ARAHostEngine::pumpPendingTransportCommands()
 {
-    static thread_local juce::int64 lastHeartbeatCheckMs = 0;
     const auto now = juce::Time::currentTimeMillis();
 
     if (now - lastHeartbeatCheckMs > 1000)
@@ -1738,9 +1754,9 @@ void ARAHostEngine::pumpPendingTransportCommands()
         }
     }
 
-    // One-shot ProcessContext push ONLY when user clicked ruler / changed loop while Logic's track is asleep (>300ms).
-    // Never runs continuously (zero idle CPU, zero contention with Logic's real-time AUOOPRenderingServer thread!).
-    if (araBound.load() && ! hostCurrentlyPlaying.load() && ! previewPlaying.load()
+    // One-shot ProcessContext push ONLY for Melodyne when user clicked ruler / changed loop while Logic's track is asleep (>300ms).
+    // Never runs for RePitch / VocAlign (prevents message-thread lockup during RePitch note tuning!).
+    if (allowIdleMessageThreadPump.load() && araBound.load() && ! hostCurrentlyPlaying.load() && ! previewPlaying.load()
         && (now - lastRealAudioBlockMs.load()) > 300
         && idleContextDirty.exchange (false))
     {

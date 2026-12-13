@@ -375,9 +375,11 @@ void ARABridgeEditor::rebuildHostedEditorNow()
     if (! bridgeProcessor.getEngine().hasLoadedPlugin())
         return;
 
-    // Never attach Melodyne/RePitch/VocAlign IPlugView to an unshown or zero-sized ViewBridge NSView!
+    // Never attach Melodyne/RePitch/VocAlign IPlugView to an unshown, zero-sized ViewBridge NSView,
+    // or BEFORE a pending multi-track ARA2 archive restore has finished (otherwise RePitch opens with invisible notes!)
     auto contentArea = getLocalBounds().withTrimmedTop (getHeaderHeight());
-    if (! isShowing() || contentArea.getWidth() < 100 || contentArea.getHeight() < 100)
+    if (! isShowing() || contentArea.getWidth() < 100 || contentArea.getHeight() < 100
+        || bridgeProcessor.getEngine().hasPendingArchiveRestore())
     {
         scheduleRebuildHostedEditor (60);
         return;
