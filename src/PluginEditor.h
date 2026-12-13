@@ -23,9 +23,12 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
     void filesDropped (const juce::StringArray& files, int x, int y) override;
     bool keyPressed (const juce::KeyPress& key) override;
+    void mouseDown (const juce::MouseEvent& event) override;
+    void mouseEnter (const juce::MouseEvent& event) override;
 
 private:
     void timerCallback() override;
+    void claimShiftWTarget() noexcept;
     void buildPluginButtons();
     void selectPluginByIndex (int idx);
     void scheduleRebuildHostedEditor (int delayMs = 60);
@@ -47,6 +50,7 @@ private:
     juce::TextButton captureButton { "Capture" };
     juce::ToggleButton dryMonitorButton { "Dry" };
     juce::ToggleButton mmcSyncButton { "MMC" };
+    juce::TextButton sharedLinkButton { "Link" };
     juce::TextButton clearButton { "Clear" };
     juce::TextButton helperButton { "Start Helper" };
     juce::Label statusLabel;
@@ -57,6 +61,7 @@ private:
     juce::int64 lastConsumedInboxSeq = 0;
     juce::int64 lastInboxModTimeMs = -1;
     uint64_t pendingRebuildToken = 0;
+    uint64_t editorInstanceId = 0;
 
     // Async file chooser (must stay alive while open)
     std::unique_ptr<juce::FileChooser> fileChooser;

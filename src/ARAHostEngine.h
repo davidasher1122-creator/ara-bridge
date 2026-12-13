@@ -136,7 +136,7 @@ public:
     bool isARABound() const;
     juce::PluginDescription getLoadedPluginDescription() const;
     juce::String getStatusText() const;
-    float getAnalysisProgress() const noexcept { return analysisProgress.load(); }
+    float getAnalysisProgress() const;
 
     // Create the hosted VST3 plugin's native UI editor (must be destroyed before unloadPlugin!)
     std::unique_ptr<juce::AudioProcessorEditor> createHostedEditor();
@@ -152,6 +152,15 @@ public:
 
     void setMmcSyncEnabled (bool enabled) noexcept { mmcSyncEnabled.store (enabled); }
     bool isMmcSyncEnabled() const noexcept { return mmcSyncEnabled.load(); }
+
+    // Stage 3: Multi-track Shared ARA Document Mode (e.g. VocAlign 6 Pro Guide+Dub, Melodyne multi-track)
+    // When enabled (default), all ARA Bridge instances hosting the same ARA plugin inside the same
+    // AUHostingServiceXPC process share one ARAHostDocumentController with distinct RegionSequences!
+    void setSharedDocumentMode (bool enabled) noexcept { sharedDocumentMode.store (enabled); }
+    bool isSharedDocumentMode() const noexcept { return sharedDocumentMode.load(); }
+    int getSharedMemberCount() const;
+    int getTrackNumber() const noexcept { return trackNumber.load(); }
+    juce::String getSharedDocumentKey() const;
 
     // Call periodically on the message thread (e.g. 60Hz) to execute loop wrap MMC locates
     void pumpPendingTransportCommands();
@@ -202,7 +211,8 @@ private:
     class ContentAccessController;
     class ModelUpdateController;
     class PlaybackController;
-    struct ARADocumentContext;
+    struct SharedARADocument;
+    struct ARATrackContext;
 
     class ScopedPluginDeactivator;
 
@@ -231,25 +241,26 @@ private:
 
     // Hosted plugin + ARA objects (ORDER MATTERS FOR TEARDOWN!)
     // Destroyed in reverse declaration order:
-    // 1. araContext (PlaybackRegion -> AudioModification -> AudioSource -> RegionSequence -> MusicalContext)
+    // 1. araContext (PlaybackRegion -> AudioModification -> AudioSource -> RegionSequence)
     // 2. playbackRenderer / editorRenderer
-    // 3. innerPlugin (unbinds from documentController)
-    // 4. documentController (last!)
-    std::unique_ptr<juce::ARAHostDocumentController> documentController;
+    // 3. innerPlugin (unbinds from sharedDoc->documentController)
+    // 4. sharedDoc (ref-counted: MusicalContext -> documentController destroyed when last member leaves!)
+    std::shared_ptr<SharedARADocument> sharedDoc;
     std::unique_ptr<juce::AudioPluginInstance> innerPlugin;
     juce::ARAHostModel::PlaybackRendererInterface playbackRenderer;
     juce::ARAHostModel::EditorRendererInterface editorRenderer;
     const ARA::ARAPlugInExtensionInstance* rawExtensionInstance = nullptr;
-    std::unique_ptr<ARADocumentContext> araContext;
-
-    // Raw non-owning pointers to controllers owned by documentController
-    ContentAccessController* contentAccessControllerPtr = nullptr;
-    ModelUpdateController* modelUpdateControllerPtr = nullptr;
+    std::unique_ptr<ARATrackContext> araContext;
 
     juce::PluginDescription loadedDescription;
     juce::String documentArchiveID;
     juce::String statusText { "No ARA plugin loaded" };
     std::shared_ptr<AudioClipData> currentClip;
+
+    // Multi-track shared document identity
+    std::atomic<bool> sharedDocumentMode { true };
+    std::atomic<int> trackNumber { 1 };
+    juce::String soloInstanceId { juce::Uuid().toString() };
 
     struct PrepareParams
     {

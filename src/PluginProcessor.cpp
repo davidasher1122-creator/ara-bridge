@@ -275,6 +275,38 @@ bool ARABridgeProcessor::loadARAPlugin (const juce::PluginDescription& desc, juc
     return ok;
 }
 
+bool ARABridgeProcessor::setSharedDocumentMode (bool enabled, juce::String& errorOut)
+{
+    if (engine.isSharedDocumentMode() == enabled)
+        return true;
+
+    engine.setSharedDocumentMode (enabled);
+
+    if (! engine.hasLoadedPlugin())
+    {
+        if (onStateChanged)
+            onStateChanged();
+        return true;
+    }
+
+    const auto desc = engine.getLoadedPluginDescription();
+    if (onBeforeHostedMutation)
+        onBeforeHostedMutation();
+
+    const bool ok = engine.loadPlugin (desc,
+                                       currentSampleRate,
+                                       currentBlockSize,
+                                       std::max (1, getTotalNumInputChannels()),
+                                       std::max (1, getTotalNumOutputChannels()),
+                                       errorOut);
+
+    if (onAfterHostedMutation)
+        onAfterHostedMutation();
+    if (onStateChanged)
+        onStateChanged();
+    return ok;
+}
+
 void ARABridgeProcessor::unloadARAPlugin()
 {
     if (onBeforeHostedMutation)

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 namespace arabridge
 {
@@ -166,18 +167,24 @@ class ARAHostEngine::RegionSequenceObj
     {
         auto props = juce::ARAHostModel::RegionSequence::getEmptyProperties();
         props.name = nameUtf8.c_str();
-        props.orderIndex = 0;
+        props.orderIndex = orderIndex;
         props.musicalContextRef = musicalContext.getPluginRef();
-        props.color = nullptr;
+        props.color = &color;
         return props;
     }
 
 public:
     using Converter = juce::ARAHostModel::ConversionFunctions<RegionSequenceObj*, ARA::ARARegionSequenceHostRef>;
 
-    RegionSequenceObj (ARA::Host::DocumentController& dc, MusicalContextObj& ctx, juce::String nameIn)
+    RegionSequenceObj (ARA::Host::DocumentController& dc,
+                       MusicalContextObj& ctx,
+                       juce::String nameIn,
+                       ARA::ARAInt32 orderIdx,
+                       ARA::ARAColor trackColor)
         : musicalContext (ctx),
           nameUtf8 (nameIn.isNotEmpty() ? nameIn.toStdString() : "Track 1"),
+          orderIndex (orderIdx),
+          color (trackColor),
           sequence (Converter::toHostRef (this), dc, buildProperties())
     {
     }
@@ -188,6 +195,8 @@ public:
 private:
     MusicalContextObj& musicalContext;
     std::string nameUtf8;
+    ARA::ARAInt32 orderIndex = 0;
+    ARA::ARAColor color { 0.22f, 0.55f, 0.95f };
     juce::ARAHostModel::RegionSequence sequence;
 };
 
@@ -543,54 +552,226 @@ private:
 };
 
 //==============================================================================
+// Stage 3: Shared Multi-Track ARA Document (one DocumentController shared across
+// multiple ARA Bridge tracks inside the same AUHostingServiceXPC process!)
+//==============================================================================
+struct ARAHostEngine::SharedARADocument
+{
+    explicit SharedARADocument (juce::String keyIn)
+        : registryKey (std::move (keyIn))
+    {
+    }
+
+    ~SharedARADocument()
+    {
+        const std::lock_guard<std::mutex> lock (docMutex);
+        if (documentController != nullptr && musicalContext != nullptr)
+        {
+            const juce::ARAEditGuard editGuard (documentController->getDocumentController());
+            musicalContext.reset();
+        }
+        musicalContext.reset();
+        documentController.reset();
+    }
+
+    int registerMember (ARAHostEngine* eng, int preferredTrackNum)
+    {
+        const std::lock_guard<std::mutex> lock (membersMutex);
+        if (std::find (members.begin(), members.end(), eng) == members.end())
+            members.push_back (eng);
+
+        int assigned = preferredTrackNum;
+        if (assigned <= 0 || usedTrackSlots.count (assigned) > 0)
+        {
+            assigned = 1;
+            while (usedTrackSlots.count (assigned) > 0)
+                ++assigned;
+        }
+        usedTrackSlots.insert (assigned);
+        return assigned;
+    }
+
+    void unregisterMember (ARAHostEngine* eng, int assignedSlot)
+    {
+        const std::lock_guard<std::mutex> lock (membersMutex);
+        members.erase (std::remove (members.begin(), members.end(), eng), members.end());
+        usedTrackSlots.erase (assignedSlot);
+    }
+
+    int getMemberCount() const
+    {
+        const std::lock_guard<std::mutex> lock (membersMutex);
+        return static_cast<int> (members.size());
+    }
+
+    template <typename Fn>
+    void forEachMember (Fn&& fn) const
+    {
+        const std::lock_guard<std::mutex> lock (membersMutex);
+        for (auto* m : members)
+            if (m != nullptr)
+                fn (*m);
+    }
+
+    bool tryClaimLoopJump (juce::int64 nowMs) noexcept
+    {
+        auto prev = lastSharedLoopJumpMs.load();
+        if (nowMs - prev <= 500)
+            return false;
+        return lastSharedLoopJumpMs.compare_exchange_strong (prev, nowMs);
+    }
+
+    static ARA::ARAColor colorForTrack (int trackNum) noexcept
+    {
+        static constexpr ARA::ARAColor kPalette[] = {
+            { 0.22f, 0.55f, 0.95f }, // Track 1 (Guide): Blue
+            { 0.20f, 0.78f, 0.45f }, // Track 2 (Dub 1): Green
+            { 0.95f, 0.65f, 0.15f }, // Track 3 (Dub 2): Amber
+            { 0.68f, 0.38f, 0.95f }, // Track 4: Purple
+            { 0.15f, 0.78f, 0.85f }, // Track 5: Cyan
+            { 0.95f, 0.35f, 0.42f }  // Track 6: Coral
+        };
+        const int idx = std::max (0, trackNum - 1) % 6;
+        return kPalette[idx];
+    }
+
+    juce::String registryKey;
+    juce::String documentArchiveID;
+
+    // Serializes all ARA::Host::DocumentController edits & archiving across tracks
+    mutable std::mutex docMutex;
+
+    // Order matters: musicalContext destroyed before documentController in ~SharedARADocument()
+    std::unique_ptr<juce::ARAHostDocumentController> documentController;
+    std::unique_ptr<MusicalContextObj> musicalContext;
+
+    // Non-owning pointers to controllers owned by documentController
+    ContentAccessController* contentAccessController = nullptr;
+    ModelUpdateController* modelUpdateController = nullptr;
+
+    std::atomic<float> analysisProgress { 1.0f };
+    double currentBpm = 120.0;
+    int currentTimeSigNum = 4;
+    int currentTimeSigDen = 4;
+
+    // Shared MMC anti-feedback debounce state across all tracks in this document
+    std::atomic<int64_t> lastSharedPlayStartMs { 0 };
+    std::atomic<int64_t> lastSharedStopMs { 0 };
+    std::atomic<int64_t> lastSharedLoopJumpMs { 0 };
+    juce::int64 lastLocateSentMs = 0;
+    double lastLocateSentSec = -1.0;
+
+    struct TrackRefs
+    {
+        ARA::ARAAudioSourceRef sourceRef = nullptr;
+        ARA::ARAAudioModificationRef modRef = nullptr;
+    };
+
+    // Guarded by docMutex
+    std::map<ARAHostEngine*, TrackRefs> activeTrackRefs;
+
+    mutable std::mutex membersMutex;
+    std::vector<ARAHostEngine*> members;
+    std::set<int> usedTrackSlots;
+
+    struct Registry
+    {
+        static Registry& instance()
+        {
+            static Registry reg;
+            return reg;
+        }
+
+        std::mutex mutex;
+        std::map<juce::String, std::weak_ptr<SharedARADocument>> docs;
+    };
+};
+
+//==============================================================================
 class ARAHostEngine::PlaybackController final : public ARA::Host::PlaybackControllerInterface
 {
 public:
-    explicit PlaybackController (ARAHostEngine& eng) : engine (eng) {}
+    explicit PlaybackController (SharedARADocument& docIn) : sharedDoc (docIn) {}
 
     void requestStartPlayback() noexcept override
     {
         const auto now = juce::Time::currentTimeMillis();
 
-        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
+        bool anyHostPlaying = false;
+        bool mmcOn = false;
+        bool helperAlive = false;
+        bool cycleEnabled = false;
+        double cycleStart = 0.0;
+        double cycleDur = 0.0;
+        double curPos = 0.0;
+
+        sharedDoc.forEachMember ([&] (ARAHostEngine& m)
         {
-            // Never spam MMC PLAY if Logic is already playing or just started
-            if (engine.hostCurrentlyPlaying.load() || (now - engine.lastPlayStartMs.load()) < 250)
+            if (m.hostCurrentlyPlaying.load())
+                anyHostPlaying = true;
+            if (m.mmcSyncEnabled.load())
+                mmcOn = true;
+            if (m.helperAliveCached.load())
+                helperAlive = true;
+            if (m.previewCycleEnabled.load() && m.previewCycleDurationSec.load() > 0.1)
+            {
+                cycleEnabled = true;
+                cycleStart = m.previewCycleStartSec.load();
+                cycleDur = m.previewCycleDurationSec.load();
+            }
+            curPos = m.getPreviewPositionSeconds();
+        });
+
+        if (mmcOn && helperAlive)
+        {
+            if (anyHostPlaying || (now - sharedDoc.lastSharedPlayStartMs.load()) < 250)
                 return;
 
-            engine.lastPlayStartMs.store (now);
+            sharedDoc.lastSharedPlayStartMs.store (now);
 
-            if (engine.previewCycleEnabled.load() && engine.previewCycleDurationSec.load() > 0.1)
+            if (cycleEnabled)
             {
-                const double cStart = engine.previewCycleStartSec.load();
-                const double cEnd = cStart + engine.previewCycleDurationSec.load();
-                const double cur = engine.getPreviewPositionSeconds();
-                if (cur < cStart - 0.05 || cur >= cEnd - 0.05)
-                    sendDebouncedLocate (cStart, true);
+                const double cEnd = cycleStart + cycleDur;
+                if (curPos < cycleStart - 0.05 || curPos >= cEnd - 0.05)
+                    sendDebouncedLocate (cycleStart, true);
             }
             udpSender.sendPlay();
         }
-        else if (! engine.hostCurrentlyPlaying.load())
+        else if (! anyHostPlaying)
         {
-            engine.previewPlaying.store (true);
+            sharedDoc.forEachMember ([] (ARAHostEngine& m) { m.previewPlaying.store (true); });
         }
     }
 
     void requestStopPlayback() noexcept override
     {
-        engine.previewPlaying.store (false);
+        sharedDoc.forEachMember ([] (ARAHostEngine& m) { m.previewPlaying.store (false); });
 
-        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
+        bool anyHostPlaying = false;
+        bool mmcOn = false;
+        bool helperAlive = false;
+        int64_t latestHostStartMs = sharedDoc.lastSharedPlayStartMs.load();
+
+        sharedDoc.forEachMember ([&] (ARAHostEngine& m)
+        {
+            if (m.hostCurrentlyPlaying.load())
+                anyHostPlaying = true;
+            if (m.mmcSyncEnabled.load())
+                mmcOn = true;
+            if (m.helperAliveCached.load())
+                helperAlive = true;
+            latestHostStartMs = std::max (latestHostStartMs, m.lastPlayStartMs.load());
+        });
+
+        if (mmcOn && helperAlive)
         {
             const auto now = juce::Time::currentTimeMillis();
-            // CRITICAL guardrail: never let RePitch spam MMC STOP while Logic is already stopped
-            // or within 250ms of Logic starting playback (prevents cancelling Logic's Play button!)
-            if (! engine.hostCurrentlyPlaying.load())
+            if (! anyHostPlaying)
                 return;
-            if ((now - engine.lastPlayStartMs.load()) < 250 || (now - engine.lastStopMs.load()) < 200)
+            if ((now - latestHostStartMs) < 250 || (now - sharedDoc.lastSharedStopMs.load()) < 200)
                 return;
 
-            engine.lastStopMs.store (now);
+            sharedDoc.lastSharedStopMs.store (now);
             udpSender.sendStop();
         }
     }
@@ -599,54 +780,84 @@ public:
     {
         const double sec = std::max (0.0, timePosition);
 
-        // CRITICAL guardrail: ignore stray seek requests while Logic is actively playing
-        // (RePitch emits these during playback/editing, which snapped Logic's playhead & froze playback!)
-        if (engine.hostCurrentlyPlaying.load())
+        bool anyHostPlaying = false;
+        bool mmcOn = false;
+        bool helperAlive = false;
+        sharedDoc.forEachMember ([&] (ARAHostEngine& m)
+        {
+            if (m.hostCurrentlyPlaying.load())
+                anyHostPlaying = true;
+            if (m.mmcSyncEnabled.load())
+                mmcOn = true;
+            if (m.helperAliveCached.load())
+                helperAlive = true;
+        });
+
+        // Ignore stray seek requests while Logic is actively playing (RePitch guardrail)
+        if (anyHostPlaying)
             return;
 
-        engine.setPreviewPositionSeconds (sec);
-        engine.syncStoppedPlayHeadImmediate();
+        sharedDoc.forEachMember ([sec] (ARAHostEngine& m)
+        {
+            m.setPreviewPositionSeconds (sec);
+            m.syncStoppedPlayHeadImmediate();
+        });
 
-        if (engine.mmcSyncEnabled.load() && engine.helperAliveCached.load())
+        if (mmcOn && helperAlive)
             sendDebouncedLocate (sec, false);
     }
 
     void requestSetCycleRange (ARA::ARATimePosition startTime, ARA::ARATimeDuration duration) noexcept override
     {
-        engine.previewCycleStartSec.store (std::max (0.0, startTime));
-        engine.previewCycleDurationSec.store (std::max (0.0, duration));
-        engine.syncStoppedPlayHeadImmediate();
+        const double s = std::max (0.0, startTime);
+        const double d = std::max (0.0, duration);
+        sharedDoc.forEachMember ([s, d] (ARAHostEngine& m)
+        {
+            m.previewCycleStartSec.store (s);
+            m.previewCycleDurationSec.store (d);
+            m.syncStoppedPlayHeadImmediate();
+        });
     }
 
     void requestEnableCycle (bool enable) noexcept override
     {
-        engine.previewCycleEnabled.store (enable);
-        engine.syncStoppedPlayHeadImmediate();
+        sharedDoc.forEachMember ([enable] (ARAHostEngine& m)
+        {
+            m.previewCycleEnabled.store (enable);
+            m.syncStoppedPlayHeadImmediate();
+        });
     }
 
 private:
     void sendDebouncedLocate (double sec, bool force) noexcept
     {
         const auto now = juce::Time::currentTimeMillis();
-        if (! force && std::abs (sec - engine.lastLocateSentSec) < 0.005 && (now - engine.lastLocateSentMs) < 120)
+        if (! force && std::abs (sec - sharedDoc.lastLocateSentSec) < 0.005 && (now - sharedDoc.lastLocateSentMs) < 120)
             return;
 
-        engine.lastLocateSentSec = sec;
-        engine.lastLocateSentMs = now;
+        sharedDoc.lastLocateSentSec = sec;
+        sharedDoc.lastLocateSentMs = now;
         udpSender.sendLocate (sec);
     }
 
-    ARAHostEngine& engine;
+    SharedARADocument& sharedDoc;
     ipc::HelperUdpSender udpSender;
 };
 
 //==============================================================================
-struct ARAHostEngine::ARADocumentContext
+// Per-track ARA objects inside a SharedARADocument (each ARA Bridge track owns one)
+struct ARAHostEngine::ARATrackContext
 {
-    ARADocumentContext (ARA::Host::DocumentController& dc, std::shared_ptr<AudioClipData> clipIn)
+    ARATrackContext (ARA::Host::DocumentController& dc,
+                     MusicalContextObj& sharedMusicalContext,
+                     std::shared_ptr<AudioClipData> clipIn,
+                     int trackNum)
         : clip (std::move (clipIn)),
-          musicalContext (dc),
-          regionSequence (dc, musicalContext, clip->name.isNotEmpty() ? clip->name : "Vocal"),
+          regionSequence (dc,
+                          sharedMusicalContext,
+                          "T" + juce::String (trackNum) + ": " + (clip->name.isNotEmpty() ? clip->name : "Vocal"),
+                          static_cast<ARA::ARAInt32> (std::max (0, trackNum - 1)),
+                          SharedARADocument::colorForTrack (trackNum)),
           audioSource (dc, clip),
           audioModification (dc, audioSource),
           playbackRegion (dc, regionSequence, audioModification, audioSource)
@@ -655,8 +866,7 @@ struct ARAHostEngine::ARADocumentContext
 
     std::shared_ptr<AudioClipData> clip;
 
-    // Order is critical: destroyed in reverse (playbackRegion -> audioModification -> audioSource -> regionSequence -> musicalContext)
-    MusicalContextObj musicalContext;
+    // Order is critical: destroyed in reverse (playbackRegion -> audioModification -> audioSource -> regionSequence)
     RegionSequenceObj regionSequence;
     BufferAudioSource audioSource;
     AudioModificationObj audioModification;
@@ -943,67 +1153,101 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
 
     innerPlugin = std::move (instance);
 
-    // Acquire ARAFactory and bind BEFORE any setBusArrangements / setActive / GUI calls (per ARAVST3.h)
-    juce::ARAFactoryWrapper acquiredFactory;
-    bool callbackInvoked = false;
-    juce::createARAFactoryAsync (*innerPlugin, [&] (juce::ARAFactoryWrapper factory)
-    {
-        acquiredFactory = std::move (factory);
-        callbackInvoked = true;
-    });
+    const juce::String docKey = description.fileOrIdentifier
+                                + (sharedDocumentMode.load() ? "::shared" : ("::solo::" + soloInstanceId));
 
-    if (! callbackInvoked || acquiredFactory.get() == nullptr)
+    // Acquire existing SharedARADocument for this plugin (multi-track!), or create a new one
+    std::shared_ptr<SharedARADocument> targetDoc;
     {
-        errorMessage = "Could not obtain ARA2 factory from " + description.name;
-        innerPlugin.reset();
-        statusText = errorMessage;
-        return false;
+        auto& reg = SharedARADocument::Registry::instance();
+        const std::lock_guard<std::mutex> regLock (reg.mutex);
+
+        if (auto it = reg.docs.find (docKey); it != reg.docs.end())
+            targetDoc = it->second.lock();
+
+        if (targetDoc == nullptr)
+        {
+            // Acquire ARAFactory BEFORE any setBusArrangements / setActive / GUI calls (per ARAVST3.h)
+            juce::ARAFactoryWrapper acquiredFactory;
+            bool callbackInvoked = false;
+            juce::createARAFactoryAsync (*innerPlugin, [&] (juce::ARAFactoryWrapper factory)
+            {
+                acquiredFactory = std::move (factory);
+                callbackInvoked = true;
+            });
+
+            if (! callbackInvoked || acquiredFactory.get() == nullptr)
+            {
+                errorMessage = "Could not obtain ARA2 factory from " + description.name;
+                innerPlugin.reset();
+                statusText = errorMessage;
+                return false;
+            }
+
+            auto newDoc = std::make_shared<SharedARADocument> (docKey);
+            if (acquiredFactory.get()->documentArchiveID != nullptr)
+                newDoc->documentArchiveID = juce::String::fromUTF8 (acquiredFactory.get()->documentArchiveID);
+
+            auto audioAccess = std::make_unique<AudioAccessController>();
+            auto archiving = std::make_unique<ArchivingController>();
+            auto contentAccess = std::make_unique<ContentAccessController>();
+            auto modelUpdate = std::make_unique<ModelUpdateController> (newDoc->analysisProgress);
+            auto playbackCtrl = std::make_unique<PlaybackController> (*newDoc);
+
+            contentAccess->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
+            newDoc->currentBpm = currentBpm;
+            newDoc->currentTimeSigNum = currentTimeSigNum;
+            newDoc->currentTimeSigDen = currentTimeSigDen;
+            newDoc->contentAccessController = contentAccess.get();
+            newDoc->modelUpdateController = modelUpdate.get();
+
+            newDoc->documentController = juce::ARAHostDocumentController::create (
+                std::move (acquiredFactory),
+                "ARABridgeDocument",
+                std::move (audioAccess),
+                std::move (archiving),
+                std::move (contentAccess),
+                std::move (modelUpdate),
+                std::move (playbackCtrl));
+
+            if (newDoc->documentController == nullptr)
+            {
+                errorMessage = "Failed to create ARAHostDocumentController for " + description.name;
+                innerPlugin.reset();
+                statusText = errorMessage;
+                return false;
+            }
+
+            // Create the ONE shared MusicalContext for all tracks in this document
+            {
+                const juce::ARAEditGuard editGuard (newDoc->documentController->getDocumentController());
+                newDoc->musicalContext = std::make_unique<MusicalContextObj> (newDoc->documentController->getDocumentController());
+            }
+
+            reg.docs[docKey] = newDoc;
+            targetDoc = std::move (newDoc);
+        }
     }
 
-    if (acquiredFactory.get()->documentArchiveID != nullptr)
-        documentArchiveID = juce::String::fromUTF8 (acquiredFactory.get()->documentArchiveID);
-    else
-        documentArchiveID.clear();
-
-    auto audioAccess = std::make_unique<AudioAccessController>();
-    auto archiving = std::make_unique<ArchivingController>();
-    auto contentAccess = std::make_unique<ContentAccessController>();
-    auto modelUpdate = std::make_unique<ModelUpdateController> (analysisProgress);
-    auto playbackCtrl = std::make_unique<PlaybackController> (*this);
-
-    contentAccess->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
-    contentAccessControllerPtr = contentAccess.get();
-    modelUpdateControllerPtr = modelUpdate.get();
-
-    documentController = juce::ARAHostDocumentController::create (std::move (acquiredFactory),
-                                                                  "ARABridgeDocument",
-                                                                  std::move (audioAccess),
-                                                                  std::move (archiving),
-                                                                  std::move (contentAccess),
-                                                                  std::move (modelUpdate),
-                                                                  std::move (playbackCtrl));
-
-    if (documentController == nullptr)
-    {
-        errorMessage = "Failed to create ARAHostDocumentController for " + description.name;
-        contentAccessControllerPtr = nullptr;
-        modelUpdateControllerPtr = nullptr;
-        innerPlugin.reset();
-        statusText = errorMessage;
-        return false;
-    }
+    sharedDoc = std::move (targetDoc);
+    documentArchiveID = sharedDoc->documentArchiveID;
+    const int assignedTrack = sharedDoc->registerMember (this, trackNumber.load());
+    trackNumber.store (assignedTrack);
 
     const ARA::ARAPlugInInstanceRoleFlags allRoles =
         ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole;
 
-    const auto extInstance = documentController->bindDocumentToPluginInstance (*innerPlugin, allRoles, allRoles);
+    const auto extInstance = [&]
+    {
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        return sharedDoc->documentController->bindDocumentToPluginInstance (*innerPlugin, allRoles, allRoles);
+    }();
     if (! extInstance.isValid())
     {
         errorMessage = "Failed to bind ARA document to " + description.name;
         innerPlugin.reset();
-        documentController.reset();
-        contentAccessControllerPtr = nullptr;
-        modelUpdateControllerPtr = nullptr;
+        sharedDoc->unregisterMember (this, assignedTrack);
+        sharedDoc.reset();
         statusText = errorMessage;
         return false;
     }
@@ -1088,9 +1332,11 @@ void ARAHostEngine::detachAndDestroyContextLocked()
     playbackRenderer.remove (region);
     editorRenderer.remove (region);
 
-    if (documentController != nullptr)
+    if (sharedDoc != nullptr && sharedDoc->documentController != nullptr)
     {
-        const juce::ARAEditGuard editGuard (documentController->getDocumentController());
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        sharedDoc->activeTrackRefs.erase (this);
+        const juce::ARAEditGuard editGuard (sharedDoc->documentController->getDocumentController());
         araContext.reset();
     }
     else
@@ -1123,12 +1369,34 @@ void ARAHostEngine::unloadPlugin()
     }
 
     prepareParams.prepared = false;
-    contentAccessControllerPtr = nullptr;
-    modelUpdateControllerPtr = nullptr;
-    documentController.reset();
+
+    if (sharedDoc != nullptr)
+    {
+        sharedDoc->unregisterMember (this, trackNumber.load());
+        sharedDoc.reset();
+    }
+
     loadedDescription = {};
     documentArchiveID.clear();
     statusText = "No ARA plugin loaded";
+}
+
+int ARAHostEngine::getSharedMemberCount() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return sharedDoc != nullptr ? sharedDoc->getMemberCount() : 0;
+}
+
+juce::String ARAHostEngine::getSharedDocumentKey() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return sharedDoc != nullptr ? sharedDoc->registryKey : juce::String{};
+}
+
+float ARAHostEngine::getAnalysisProgress() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return sharedDoc != nullptr ? sharedDoc->analysisProgress.load() : analysisProgress.load();
 }
 
 bool ARAHostEngine::hasLoadedPlugin() const
@@ -1254,10 +1522,19 @@ void ARAHostEngine::pumpPendingTransportCommands()
     if (loopJumpSec >= 0.0 && mmcSyncEnabled.load() && helperAliveCached.load()
         && hostCurrentlyPlaying.load() && (now - lastLoopJumpMs) > 500)
     {
-        lastLoopJumpMs = now;
-        lastLocateSentMs = now;
-        lastLocateSentSec = loopJumpSec;
-        ipc::sendMMCLocate (loopJumpSec);
+        bool claimed = true;
+        {
+            const std::lock_guard<std::mutex> lock (configMutex);
+            if (sharedDoc != nullptr)
+                claimed = sharedDoc->tryClaimLoopJump (now);
+        }
+        if (claimed)
+        {
+            lastLoopJumpMs = now;
+            lastLocateSentMs = now;
+            lastLocateSentSec = loopJumpSec;
+            ipc::sendMMCLocate (loopJumpSec);
+        }
     }
 
     // One-shot ProcessContext push ONLY when user clicked ruler / changed loop while Logic's track is asleep (>300ms).
@@ -1295,10 +1572,11 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
     if (currentClip == nullptr || ! currentClip->isValid())
         return true;
 
-    if (documentController == nullptr || innerPlugin == nullptr)
+    if (sharedDoc == nullptr || sharedDoc->documentController == nullptr || sharedDoc->musicalContext == nullptr || innerPlugin == nullptr)
         return false;
 
-    auto& dc = documentController->getDocumentController();
+    const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+    auto& dc = sharedDoc->documentController->getDocumentController();
 
     const bool hasArchive = (araArchiveToRestore != nullptr && araArchiveToRestore->getSize() > 0);
     const bool useARA2Persistency = dc.supportsPartialPersistency();
@@ -1308,6 +1586,7 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
     readerCtx.documentArchiveID = (archiveDocID.isNotEmpty() ? archiveDocID : documentArchiveID).toStdString();
     auto readerRef = ArchivingController::ReaderConverter::toHostRef (&readerCtx);
 
+    const int tNum = trackNumber.load();
     bool restoreOk = true;
     {
         ScopedPluginDeactivator deactivator (*this);
@@ -1316,7 +1595,7 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
         {
             // ARA 1 monolithic restore bracket
             restoreOk = dc.beginRestoringDocumentFromArchive (readerRef);
-            araContext = std::make_unique<ARADocumentContext> (dc, currentClip);
+            araContext = std::make_unique<ARATrackContext> (dc, *sharedDoc->musicalContext, currentClip, tNum);
             auto& region = araContext->playbackRegion.getPlaybackRegion();
             playbackRenderer.add (region);
             editorRenderer.add (region);
@@ -1326,7 +1605,7 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
         {
             // ARA 2 edit cycle: attach regions to renderers BEFORE endEditing() so attached UI sees a consistent graph!
             const juce::ARAEditGuard editGuard (dc);
-            araContext = std::make_unique<ARADocumentContext> (dc, currentClip);
+            araContext = std::make_unique<ARATrackContext> (dc, *sharedDoc->musicalContext, currentClip, tNum);
 
             if (hasArchive && useARA2Persistency)
                 restoreOk = dc.restoreObjectsFromArchive (readerRef, nullptr);
@@ -1335,6 +1614,14 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
             playbackRenderer.add (region);
             editorRenderer.add (region);
         }
+    }
+
+    if (araContext != nullptr)
+    {
+        sharedDoc->activeTrackRefs[this] = {
+            araContext->audioSource.getPluginRef(),
+            araContext->audioModification.getModification().getPluginRef()
+        };
     }
 
     notifyEditorViewSelectionLocked();
@@ -1361,9 +1648,10 @@ bool ARAHostEngine::setAudioClipStartTime (double newStartSeconds)
 
     currentClip->startInPlaybackTime = std::max (0.0, newStartSeconds);
 
-    if (documentController != nullptr && araContext != nullptr)
+    if (sharedDoc != nullptr && sharedDoc->documentController != nullptr && araContext != nullptr)
     {
-        auto& dc = documentController->getDocumentController();
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        auto& dc = sharedDoc->documentController->getDocumentController();
         const juce::ARAEditGuard editGuard (dc);
         araContext->playbackRegion.updateStartInPlaybackTime (dc, currentClip->startInPlaybackTime);
     }
@@ -1411,16 +1699,27 @@ void ARAHostEngine::updateMusicalContextIfNeeded (double bpm, int timeSigNum, in
     if (timeSigDen > 0)
         currentTimeSigDen = timeSigDen;
 
-    if (contentAccessControllerPtr != nullptr)
-        contentAccessControllerPtr->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
-
-    if (documentController != nullptr && araContext != nullptr)
+    if (sharedDoc != nullptr && sharedDoc->documentController != nullptr && sharedDoc->musicalContext != nullptr)
     {
-        auto& dc = documentController->getDocumentController();
-        const juce::ARAEditGuard editGuard (dc);
-        dc.updateMusicalContextContent (araContext->musicalContext.getPluginRef(),
-                                        nullptr,
-                                        ARA::ContentUpdateScopes::everythingIsAffected());
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        const bool docChanged = (std::abs (currentBpm - sharedDoc->currentBpm) > 0.01)
+                                || (currentTimeSigNum != sharedDoc->currentTimeSigNum)
+                                || (currentTimeSigDen != sharedDoc->currentTimeSigDen);
+        if (docChanged)
+        {
+            sharedDoc->currentBpm = currentBpm;
+            sharedDoc->currentTimeSigNum = currentTimeSigNum;
+            sharedDoc->currentTimeSigDen = currentTimeSigDen;
+
+            if (sharedDoc->contentAccessController != nullptr)
+                sharedDoc->contentAccessController->setTempoAndSignature (currentBpm, currentTimeSigNum, currentTimeSigDen);
+
+            auto& dc = sharedDoc->documentController->getDocumentController();
+            const juce::ARAEditGuard editGuard (dc);
+            dc.updateMusicalContextContent (sharedDoc->musicalContext->getPluginRef(),
+                                            nullptr,
+                                            ARA::ContentUpdateScopes::everythingIsAffected());
+        }
     }
 }
 
@@ -1659,6 +1958,8 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
     parentXml.setAttribute ("bpm", currentBpm);
     parentXml.setAttribute ("timeSigNum", currentTimeSigNum);
     parentXml.setAttribute ("timeSigDen", currentTimeSigDen);
+    parentXml.setAttribute ("sharedMode", sharedDocumentMode.load());
+    parentXml.setAttribute ("trackNumber", trackNumber.load());
 
     if (innerPlugin != nullptr)
     {
@@ -1712,18 +2013,46 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
         }
     }
 
-    // Store full ARA2 document archive (all Melodyne / RePitch / VocAlign edits!)
-    if (documentController != nullptr && araContext != nullptr)
+    // Store full ARA2 document archive (all Melodyne / RePitch / VocAlign edits & multi-track links!)
+    if (sharedDoc != nullptr && sharedDoc->documentController != nullptr && araContext != nullptr)
     {
-        auto& dc = documentController->getDocumentController();
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        auto& dc = sharedDoc->documentController->getDocumentController();
         juce::MemoryBlock archiveData;
         auto writerRef = ArchivingController::WriterConverter::toHostRef (&archiveData);
 
         bool stored = false;
         if (dc.supportsPartialPersistency())
-            stored = dc.storeObjectsToArchive (writerRef, nullptr);
+        {
+            std::vector<ARA::ARAAudioSourceRef> sourceRefs;
+            std::vector<ARA::ARAAudioModificationRef> modRefs;
+            for (const auto& [engPtr, refs] : sharedDoc->activeTrackRefs)
+            {
+                if (refs.sourceRef != nullptr)
+                    sourceRefs.push_back (refs.sourceRef);
+                if (refs.modRef != nullptr)
+                    modRefs.push_back (refs.modRef);
+            }
+
+            ARA::ARAStoreObjectsFilter filter {};
+            filter.structSize = ARA::kARAStoreObjectsFilterMinSize;
+            filter.documentData = ARA::kARATrue;
+            filter.audioSourceRefsCount = sourceRefs.size();
+            filter.audioSourceRefs = sourceRefs.empty() ? nullptr : sourceRefs.data();
+            filter.audioModificationRefsCount = modRefs.size();
+            filter.audioModificationRefs = modRefs.empty() ? nullptr : modRefs.data();
+
+            stored = dc.storeObjectsToArchive (writerRef, &filter);
+            if (! stored || archiveData.getSize() == 0)
+            {
+                archiveData.reset();
+                stored = dc.storeObjectsToArchive (writerRef, nullptr);
+            }
+        }
         else
+        {
             stored = dc.storeDocumentToArchive (writerRef);
+        }
 
         if (stored && archiveData.getSize() > 0)
         {
@@ -1744,6 +2073,8 @@ bool ARAHostEngine::restoreStateFromXml (const juce::XmlElement& parentXml,
     currentBpm = parentXml.getDoubleAttribute ("bpm", 120.0);
     currentTimeSigNum = parentXml.getIntAttribute ("timeSigNum", 4);
     currentTimeSigDen = parentXml.getIntAttribute ("timeSigDen", 4);
+    sharedDocumentMode.store (parentXml.getBoolAttribute ("sharedMode", true));
+    trackNumber.store (std::max (1, parentXml.getIntAttribute ("trackNumber", 1)));
 
     // 1. Load hosted plugin description
     if (auto* hostedContainer = parentXml.getChildByName ("HostedPlugin"))

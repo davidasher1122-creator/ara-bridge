@@ -5,6 +5,11 @@ namespace arabridge
 
 namespace
 {
+    // Process-wide Shift+W multi-window target coordination (so only the active ARA Bridge window consumes Shift+W!)
+    std::atomic<uint64_t> gNextEditorId { 1 };
+    std::atomic<uint64_t> gActiveShiftWEditorId { 0 };
+    std::atomic<juce::int64> gGlobalConsumedInboxSeq { 0 };
+
     juce::String formatTimeSeconds (double seconds)
     {
         if (seconds < 0.0)
@@ -26,13 +31,19 @@ namespace
 
 ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     : AudioProcessorEditor (&p),
-      bridgeProcessor (p)
+      bridgeProcessor (p),
+      editorInstanceId (gNextEditorId.fetch_add (1))
 {
     setResizable (true, true);
-    setResizeLimits (860, 500, 3840, 2160);
+    setResizeLimits (920, 500, 3840, 2160);
 
     // Ignore any stale inbox file written before this editor opened
-    lastConsumedInboxSeq = ipc::readInboxAudioFile (lastInboxModTimeMs).seq;
+    const auto initialSeq = ipc::readInboxAudioFile (lastInboxModTimeMs).seq;
+    lastConsumedInboxSeq = initialSeq;
+    juce::int64 prevGlobal = gGlobalConsumedInboxSeq.load();
+    while (initialSeq > prevGlobal && ! gGlobalConsumedInboxSeq.compare_exchange_weak (prevGlobal, initialSeq)) {}
+
+    claimShiftWTarget();
 
     // Local preview / MMC Play-Stop toggle button
     playPreviewButton.onClick = [this]
@@ -98,6 +109,21 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     };
     addAndMakeVisible (mmcSyncButton);
 
+    // Multi-track Shared ARA Document Link toggle (VocAlign 6 Pro Guide+Dub / Melodyne Multi-track)
+    sharedLinkButton.setTooltip ("Link tracks into ONE shared ARA document (for VocAlign 6 Pro Guide+Dub & Melodyne multi-track). Click to switch to Solo.");
+    sharedLinkButton.onClick = [this]
+    {
+        const bool nextShared = ! bridgeProcessor.getEngine().isSharedDocumentMode();
+        juce::String err;
+        if (! bridgeProcessor.setSharedDocumentMode (nextShared, err))
+            lastErrorText = err;
+        else
+            lastErrorText.clear();
+        updateToolbarState();
+        repaint();
+    };
+    addAndMakeVisible (sharedLinkButton);
+
     // Clear audio button
     clearButton.onClick = [this]
     {
@@ -156,10 +182,27 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
 ARABridgeEditor::~ARABridgeEditor()
 {
     stopTimer();
+    uint64_t expected = editorInstanceId;
+    gActiveShiftWEditorId.compare_exchange_strong (expected, 0);
     bridgeProcessor.onBeforeHostedMutation = nullptr;
     bridgeProcessor.onAfterHostedMutation = nullptr;
     bridgeProcessor.onStateChanged = nullptr;
     hostedEditor.reset();
+}
+
+void ARABridgeEditor::claimShiftWTarget() noexcept
+{
+    gActiveShiftWEditorId.store (editorInstanceId);
+}
+
+void ARABridgeEditor::mouseDown (const juce::MouseEvent&)
+{
+    claimShiftWTarget();
+}
+
+void ARABridgeEditor::mouseEnter (const juce::MouseEvent&)
+{
+    claimShiftWTarget();
 }
 
 void ARABridgeEditor::buildPluginButtons()
@@ -293,10 +336,20 @@ void ARABridgeEditor::pollShiftWInbox()
     if (! isShowing())
         return;
 
+    // If no active Shift+W target is claimed yet (e.g. previous window closed), claim it!
+    uint64_t zero = 0;
+    gActiveShiftWEditorId.compare_exchange_strong (zero, editorInstanceId);
+
+    // Only the active/most-recently-focused ARA Bridge window consumes Shift+W!
+    if (gActiveShiftWEditorId.load() != editorInstanceId)
+        return;
+
     const auto entry = ipc::readInboxAudioFile (lastInboxModTimeMs);
-    if (entry.seq > lastConsumedInboxSeq && entry.file.existsAsFile())
+    const auto globalSeq = gGlobalConsumedInboxSeq.load();
+    if (entry.seq > lastConsumedInboxSeq && entry.seq > globalSeq && entry.file.existsAsFile())
     {
         lastConsumedInboxSeq = entry.seq;
+        gGlobalConsumedInboxSeq.store (entry.seq);
 
         // If user hasn't picked a plugin yet, auto-load Melodyne (or first available plugin)
         if (! bridgeProcessor.getEngine().hasLoadedPlugin() && pluginButtons.size() > 0)
@@ -384,6 +437,23 @@ void ARABridgeEditor::updateToolbarState()
     dryMonitorButton.setToggleState (bridgeProcessor.isMonitoringDry(), juce::dontSendNotification);
 
     const auto& engine = bridgeProcessor.getEngine();
+    const bool isShared = engine.isSharedDocumentMode();
+    const int memberCount = engine.getSharedMemberCount();
+
+    if (isShared)
+    {
+        sharedLinkButton.setButtonText (memberCount > 0 ? ("Link (" + juce::String (memberCount) + ")") : "Link");
+        if (memberCount > 1)
+            sharedLinkButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff238636));
+        else
+            sharedLinkButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1f6feb));
+    }
+    else
+    {
+        sharedLinkButton.setButtonText ("Solo");
+        sharedLinkButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff484f58));
+    }
+
     juce::String status;
 
     if (lastErrorText.isNotEmpty())
@@ -396,22 +466,25 @@ void ARABridgeEditor::updateToolbarState()
         statusLabel.setColour (juce::Label::textColourId,
                                engine.isARABound() ? juce::Colour (0xff7ee787) : juce::Colour (0xffc8d1dc));
 
+        const juce::String trackPrefix = engine.isARABound()
+            ? ("T" + juce::String (engine.getTrackNumber()) + " | ")
+            : juce::String{};
+
         if (auto clip = engine.getAudioClip(); clip != nullptr && clip->isValid())
         {
-            status = clip->name + " (" + juce::String (clip->getDurationSeconds(), 1) + "s @ "
+            status = trackPrefix + clip->name + " (" + juce::String (clip->getDurationSeconds(), 1) + "s @ "
                      + formatTimeSeconds (clip->startInPlaybackTime) + ")";
         }
         else
         {
-            status = engine.isARABound() ? "Press Shift+W in Logic or Load..." : "Pick a plugin";
+            status = trackPrefix + (engine.isARABound() ? "Press Shift+W in Logic or Load..." : "Pick a plugin");
         }
 
         const float progress = engine.getAnalysisProgress();
         if (engine.hasAudioClip() && progress < 0.99f)
             status += " | " + juce::String (static_cast<int> (progress * 100.0f)) + "%";
 
-        status += " | " + juce::String (bridgeProcessor.getLastHostBpm(), 1) + " BPM"
-                  + " | PID " + juce::String (bridgeProcessor.getCurrentProcessId());
+        status += " | " + juce::String (bridgeProcessor.getLastHostBpm(), 1) + " BPM";
     }
 
     statusLabel.setText (status, juce::dontSendNotification);
@@ -452,10 +525,10 @@ void ARABridgeEditor::paint (juce::Graphics& g)
         }
         else
         {
-            msg = "ARA Bridge (Stage 2)\n\n"
+            msg = "ARA Bridge (Stage 3 — Multi-Track Shared ARA)\n\n"
                   "1. Click Melodyne, RePitch, or VocAlign 6 above.\n"
-                  "2. Click 'Start Helper' once -> enables Shift+W instant loading AND Logic MMC playhead/Spacebar control!\n"
-                  "3. Select your vocal region in Logic & press Shift+W (or click Load... / drag a file here).";
+                  "2. Select a vocal region in Logic & press Shift+W to load it instantly.\n"
+                  "3. Multi-track (VocAlign Guide+Dub / Melodyne stacks): put ARA Bridge on multiple tracks with 'Link' ON — they automatically share one ARA document!";
         }
 
         g.drawFittedText (msg, contentArea.reduced (40), juce::Justification::centred, 6);
@@ -490,13 +563,16 @@ void ARABridgeEditor::resized()
     dryMonitorButton.setBounds (toolbar.removeFromLeft (48));
     toolbar.removeFromLeft (2);
 
-    mmcSyncButton.setBounds (toolbar.removeFromLeft (54));
+    mmcSyncButton.setBounds (toolbar.removeFromLeft (52));
     toolbar.removeFromLeft (4);
 
-    clearButton.setBounds (toolbar.removeFromLeft (48));
+    sharedLinkButton.setBounds (toolbar.removeFromLeft (64));
+    toolbar.removeFromLeft (4);
+
+    clearButton.setBounds (toolbar.removeFromLeft (46));
     toolbar.removeFromLeft (6);
 
-    helperButton.setBounds (toolbar.removeFromLeft (88));
+    helperButton.setBounds (toolbar.removeFromLeft (84));
     toolbar.removeFromLeft (8);
 
     statusLabel.setBounds (toolbar);

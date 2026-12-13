@@ -53,6 +53,7 @@ public:
 
     bool loadARABundle (const juce::File& vst3Bundle, juce::String& errorOut);
     bool loadARAPlugin (const juce::PluginDescription& desc, juce::String& errorOut);
+    bool setSharedDocumentMode (bool enabled, juce::String& errorOut);
     void unloadARAPlugin();
     bool loadAudioFile (const juce::File& file, juce::String& errorOut);
     bool alignClipToPlayhead();

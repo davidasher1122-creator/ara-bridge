@@ -150,6 +150,125 @@ int main()
         std::cout << "  [PASS] Restored full plugin + audio + ARA2 archive cleanly!" << std::endl;
 
         restoredEngine.unloadPlugin();
+
+        // =====================================================================
+        // Stage 3 Multi-Track Shared ARA Document Test (Guide + Dub!)
+        // =====================================================================
+        std::cout << "  [STAGE 3] Testing 2-track shared ARA document for " << desc.name << "..." << std::endl;
+        {
+            arabridge::ARAHostEngine track1, track2;
+            track1.setSharedDocumentMode (true);
+            track2.setSharedDocumentMode (true);
+
+            juce::String err1, err2;
+            if (! track1.loadPlugin (desc, 48000.0, 512, 1, 1, err1)
+                || ! track2.loadPlugin (desc, 48000.0, 512, 1, 1, err2))
+            {
+                std::cerr << "  [FAIL] Stage 3 loadPlugin: " << err1 << " / " << err2 << std::endl;
+                continue;
+            }
+
+            if (track1.getSharedMemberCount() != 2 || track2.getSharedMemberCount() != 2
+                || track1.getTrackNumber() != 1 || track2.getTrackNumber() != 2
+                || track1.getSharedDocumentKey() != track2.getSharedDocumentKey())
+            {
+                std::cerr << "  [FAIL] Stage 3 shared registry mismatch: count="
+                          << track1.getSharedMemberCount() << "," << track2.getSharedMemberCount()
+                          << " tracks=" << track1.getTrackNumber() << "," << track2.getTrackNumber() << std::endl;
+                continue;
+            }
+
+            auto makeTone = [] (float freq, const char* name, const char* sid, const char* mid)
+            {
+                auto c = std::make_shared<arabridge::AudioClipData>();
+                c->sampleRate = 48000.0;
+                const int n = 48000 * 2;
+                c->buffer.setSize (1, n);
+                for (int i = 0; i < n; ++i)
+                    c->buffer.setSample (0, i, 0.25f * std::sin (2.0f * juce::MathConstants<float>::pi * freq * static_cast<float> (i) / 48000.0f));
+                c->name = name;
+                c->startInPlaybackTime = 0.0;
+                c->audioSourcePersistentID = sid;
+                c->audioModificationPersistentID = mid;
+                return c;
+            };
+
+            if (! track1.setAudioClip (makeTone (440.0f, "Guide_LV", "s3_src_1", "s3_mod_1"))
+                || ! track2.setAudioClip (makeTone (660.0f, "Dub_LV", "s3_src_2", "s3_mod_2")))
+            {
+                std::cerr << "  [FAIL] Stage 3 setAudioClip failed" << std::endl;
+                continue;
+            }
+
+            juce::AudioBuffer<float> buf1 (1, 512), buf2 (1, 512);
+            juce::MidiBuffer m1, m2;
+            float peak1 = 0.0f, peak2 = 0.0f;
+            for (int block = 0; block < 40; ++block)
+            {
+                juce::AudioPlayHead::PositionInfo pos;
+                pos.setIsPlaying (true);
+                pos.setBpm (120.0);
+                pos.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+                pos.setTimeInSamples (static_cast<int64_t> (block) * 512);
+                pos.setTimeInSeconds (static_cast<double> (block * 512) / 48000.0);
+
+                buf1.clear();
+                buf2.clear();
+                track1.processBlock (buf1, m1, pos);
+                track2.processBlock (buf2, m2, pos);
+                peak1 = std::max (peak1, buf1.getMagnitude (0, 512));
+                peak2 = std::max (peak2, buf2.getMagnitude (0, 512));
+            }
+            std::cout << "  [PASS] Stage 3 dual-track render: T1 peak=" << peak1 << ", T2 peak=" << peak2 << std::endl;
+
+            // Save BOTH tracks, then unload Track 1 while Track 2 keeps rendering!
+            juce::XmlElement xml1 ("Track1"), xml2 ("Track2");
+            track1.saveStateToXml (xml1);
+            track2.saveStateToXml (xml2);
+
+            track1.unloadPlugin();
+            if (track2.getSharedMemberCount() != 1)
+            {
+                std::cerr << "  [FAIL] Stage 3 memberCount after T1 unload = " << track2.getSharedMemberCount() << std::endl;
+                continue;
+            }
+
+            float peak2AfterT1Unload = 0.0f;
+            for (int block = 40; block < 60; ++block)
+            {
+                juce::AudioPlayHead::PositionInfo pos;
+                pos.setIsPlaying (true);
+                pos.setBpm (120.0);
+                pos.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+                pos.setTimeInSamples (static_cast<int64_t> (block) * 512);
+                pos.setTimeInSeconds (static_cast<double> (block * 512) / 48000.0);
+                buf2.clear();
+                track2.processBlock (buf2, m2, pos);
+                peak2AfterT1Unload = std::max (peak2AfterT1Unload, buf2.getMagnitude (0, 512));
+            }
+            std::cout << "  [PASS] Stage 3 T2 survived T1 unload cleanly (peak=" << peak2AfterT1Unload << ")" << std::endl;
+            track2.unloadPlugin();
+
+            // Reopen BOTH tracks from saved XML and verify they rejoin ONE shared ARA document!
+            arabridge::ARAHostEngine r1, r2;
+            juce::String rErr1, rErr2;
+            if (! r1.restoreStateFromXml (xml1, 48000.0, 512, 1, 1, rErr1)
+                || ! r2.restoreStateFromXml (xml2, 48000.0, 512, 1, 1, rErr2))
+            {
+                std::cerr << "  [FAIL] Stage 3 dual-track restore: " << rErr1 << " / " << rErr2 << std::endl;
+                continue;
+            }
+            if (r1.getSharedMemberCount() != 2 || r2.getSharedMemberCount() != 2)
+            {
+                std::cerr << "  [FAIL] Stage 3 restored tracks did not rejoin shared doc!" << std::endl;
+                continue;
+            }
+            std::cout << "  [PASS] Stage 3 dual-track save/restore rejoined shared ARA doc (T"
+                      << r1.getTrackNumber() << " + T" << r2.getTrackNumber() << ")!" << std::endl;
+            r1.unloadPlugin();
+            r2.unloadPlugin();
+        }
+
         ++passedCount;
     }
 
