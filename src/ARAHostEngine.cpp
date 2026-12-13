@@ -843,7 +843,7 @@ public:
 
         sharedDoc.forEachMember ([&] (ARAHostEngine& m)
         {
-            if (m.hostCurrentlyPlaying.load())
+            if (m.hostCurrentlyPlaying.load() && (now - m.lastRealAudioBlockMs.load()) <= 250)
                 anyHostPlaying = true;
             if (m.mmcSyncEnabled.load())
                 mmcOn = true;
@@ -888,9 +888,10 @@ public:
         bool helperAlive = false;
         int64_t latestHostStartMs = sharedDoc.lastSharedPlayStartMs.load();
 
+        const auto nowStop = juce::Time::currentTimeMillis();
         sharedDoc.forEachMember ([&] (ARAHostEngine& m)
         {
-            if (m.hostCurrentlyPlaying.load())
+            if (m.hostCurrentlyPlaying.load() && (nowStop - m.lastRealAudioBlockMs.load()) <= 250)
                 anyHostPlaying = true;
             if (m.mmcSyncEnabled.load())
                 mmcOn = true;
@@ -919,9 +920,10 @@ public:
         bool anyHostPlaying = false;
         bool mmcOn = false;
         bool helperAlive = false;
+        const auto nowSeek = juce::Time::currentTimeMillis();
         sharedDoc.forEachMember ([&] (ARAHostEngine& m)
         {
-            if (m.hostCurrentlyPlaying.load())
+            if (m.hostCurrentlyPlaying.load() && (nowSeek - m.lastRealAudioBlockMs.load()) <= 250)
                 anyHostPlaying = true;
             if (m.mmcSyncEnabled.load())
                 mmcOn = true;
@@ -1728,6 +1730,15 @@ void ARAHostEngine::syncStoppedPlayHeadImmediate() noexcept
 void ARAHostEngine::pumpPendingTransportCommands()
 {
     const auto now = juce::Time::currentTimeMillis();
+
+    // Watchdog: Logic Pro frequently puts audio tracks to sleep immediately on Stop / Overload
+    // WITHOUT sending a trailing processBlock(isPlaying=false). Clear stuck hostCurrentlyPlaying
+    // after 250ms of silence so Play / Stop / ruler clicks NEVER lock out!
+    if (hostCurrentlyPlaying.load() && (now - lastRealAudioBlockMs.load()) > 250)
+    {
+        hostCurrentlyPlaying.store (false);
+        lastStopMs.store (now);
+    }
 
     if (now - lastHeartbeatCheckMs > 1000)
     {
