@@ -1844,10 +1844,13 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
 
             if (hasArchive && useARA2Persistency)
             {
-                if (sharedDocumentMode.load())
+                const bool needsCoalescedMultiTrackRestore =
+                    sharedDocumentMode.load() && loadedDescription.name.containsIgnoreCase ("VocAlign");
+
+                if (needsCoalescedMultiTrackRestore)
                 {
-                    // Coalesce multi-track restore: wait 150ms so T1, T2, ... TN all finish creating their
-                    // AudioSources & AudioModifications BEFORE restoring documentData (critical for VocAlign Guide+Dub!)
+                    // Coalesce multi-track VocAlign restore: wait 150ms so Guide (T1) & Dub (T2) both finish
+                    // creating their AudioSources & AudioModifications BEFORE restoring cross-track documentData!
                     if (araArchiveToRestore->getSize() >= sharedDoc->pendingRestoreArchive.getSize())
                     {
                         sharedDoc->pendingRestoreArchive = *araArchiveToRestore;
@@ -1867,7 +1870,7 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
                 }
                 else
                 {
-                    // Solo mode: restore immediately
+                    // Restore IMMEDIATELY inside the creation ARAEditGuard (before endEditing() triggers scratch analysis!)
                     std::vector<ARA::ARAPersistentID> srcIDs;
                     std::vector<ARA::ARAPersistentID> modIDs;
                     for (const auto& [engPtr, tr] : sharedDoc->activeTrackRefs)
@@ -2022,19 +2025,34 @@ void ARAHostEngine::prepareToPlay (double sampleRate, int samplesPerBlock, int n
     const juce::SpinLock::ScopedLockType audioScope (audioProcessLock);
     const std::lock_guard<std::mutex> lock (configMutex);
 
-    prepareParams.sampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
-    prepareParams.blockSize = samplesPerBlock > 0 ? samplesPerBlock : 512;
-    prepareParams.numInputs = std::max (1, numInputChannels);
-    prepareParams.numOutputs = std::max (1, numOutputChannels);
+    const double newSr = sampleRate > 0.0 ? sampleRate : 44100.0;
+    const int newBlock = samplesPerBlock > 0 ? samplesPerBlock : 512;
+    const int newIn = std::max (1, numInputChannels);
+    const int newOut = std::max (1, numOutputChannels);
+
+    const bool unchanged = prepareParams.prepared
+                           && std::abs (prepareParams.sampleRate - newSr) < 0.1
+                           && prepareParams.blockSize == newBlock
+                           && prepareParams.numInputs == newIn
+                           && prepareParams.numOutputs == newOut;
+
+    const bool busChanged = (prepareParams.numInputs != newIn || prepareParams.numOutputs != newOut);
+
+    prepareParams.sampleRate = newSr;
+    prepareParams.blockSize = newBlock;
+    prepareParams.numInputs = newIn;
+    prepareParams.numOutputs = newOut;
 
     playHead.setFallbackSampleRate (prepareParams.sampleRate);
 
-    if (innerPlugin != nullptr)
+    if (innerPlugin != nullptr && ! unchanged)
     {
         if (prepareParams.prepared)
             innerPlugin->releaseResources();
 
-        configureInnerBusLayoutLocked (prepareParams.numInputs, prepareParams.numOutputs);
+        if (busChanged || ! prepareParams.prepared)
+            configureInnerBusLayoutLocked (prepareParams.numInputs, prepareParams.numOutputs);
+
         innerPlugin->setRateAndBufferSizeDetails (prepareParams.sampleRate, prepareParams.blockSize);
         innerPlugin->prepareToPlay (prepareParams.sampleRate, prepareParams.blockSize);
         prepareParams.prepared = true;
