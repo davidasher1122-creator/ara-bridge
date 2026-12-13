@@ -171,6 +171,7 @@ public:
     std::vector<SharedTrackInfo> getSharedTrackList() const;
     int getSelectedTrackNumber() const;
     void selectTrackInSharedDocument (int targetTrackNumber);
+    bool flushPendingArchiveRestore();
     juce::String getDebugRoleSummary() const;
 
     // Call periodically on the message thread (e.g. 60Hz) to execute loop wrap MMC locates

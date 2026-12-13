@@ -1,11 +1,66 @@
+#include <CoreFoundation/CoreFoundation.h>
 #include "ARAHostEngine.h"
 #include <JuceHeader.h>
 #include <cmath>
 #include <iostream>
 
-int main()
+int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+
+    if (argc == 4 && juce::String (argv[1]) == "--replay")
+    {
+        auto xml1 = juce::XmlDocument::parse (juce::File (argv[2]));
+        auto xml2 = juce::XmlDocument::parse (juce::File (argv[3]));
+        if (xml1 == nullptr || xml2 == nullptr)
+        {
+            std::cerr << "Failed to parse replay XMLs" << std::endl;
+            return 1;
+        }
+        arabridge::ARAHostEngine e1, e2;
+        juce::String err1, err2;
+        std::cout << "Replaying T1..." << std::endl;
+        bool ok1 = e1.restoreStateFromXml (*xml1, 44100.0, 512, 1, 1, err1);
+        std::cout << "  T1 ok=" << ok1 << " err=" << err1 << " members=" << e1.getSharedMemberCount() << std::endl;
+        std::cout << "Replaying T2..." << std::endl;
+        bool ok2 = e2.restoreStateFromXml (*xml2, 44100.0, 512, 1, 1, err2);
+        std::cout << "  T2 ok=" << ok2 << " err=" << err2 << " members=" << e2.getSharedMemberCount() << std::endl;
+        bool flushOk = e2.flushPendingArchiveRestore();
+        std::cout << "  Coalesced multi-track archive restore ok=" << flushOk << std::endl;
+
+        juce::XmlElement reSaved ("ReSaved");
+        e2.saveStateToXml (reSaved);
+        auto* ara = reSaved.getChildByName ("ARAArchive");
+        std::cout << "Re-saved ARAArchive len=" << (ara != nullptr ? ara->getAllSubText().length() : 0) << std::endl;
+        auto ed2 = e2.createHostedEditor();
+        e2.notifyHostedEditorAttached();
+        CFRunLoopRunInMode (kCFRunLoopDefaultMode, 5.0, false);
+        juce::AudioBuffer<float> b1 (1, 512), b2 (1, 512);
+        juce::MidiBuffer m1, m2;
+        float pk1 = 0, pk2 = 0;
+        for (int blk = 0; blk < 200; ++blk)
+        {
+            juce::AudioPlayHead::PositionInfo pos;
+            pos.setIsPlaying (true);
+            pos.setBpm (120.0);
+            pos.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            const int64_t smp = 44100LL * 150 + blk * 512;
+            pos.setTimeInSamples (smp);
+            pos.setTimeInSeconds (static_cast<double> (smp) / 44100.0);
+            b1.clear(); b2.clear();
+            e1.processBlock (b1, m1, pos);
+            e2.processBlock (b2, m2, pos);
+            pk1 = std::max (pk1, b1.getMagnitude (0, 512));
+            pk2 = std::max (pk2, b2.getMagnitude (0, 512));
+            if (blk == 50) std::cout << "  T2 sample[0..3]=" << b2.getSample(0,0) << "," << b2.getSample(0,1) << "," << b2.getSample(0,2) << std::endl;
+        }
+        std::cout << "Replay render @150s: T1 peak=" << pk1 << ", T2 peak=" << pk2 << std::endl;
+        std::system ("ls -lt /var/folders/x7/plrtgk8x2tn2n6rtvzf_n9p00000gn/T/Ultra*/* 2>/dev/null | head -n 20");
+        ed2.reset();
+        e1.unloadPlugin();
+        e2.unloadPlugin();
+        return (ok1 && ok2) ? 0 : 1;
+    }
 
     std::cout << "=== ARA Bridge Stage 1 Smoke Test ===" << std::endl;
 
