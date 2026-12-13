@@ -24,11 +24,13 @@ public:
     void filesDropped (const juce::StringArray& files, int x, int y) override;
     bool keyPressed (const juce::KeyPress& key) override;
     void mouseDown (const juce::MouseEvent& event) override;
-    void mouseEnter (const juce::MouseEvent& event) override;
 
 private:
     void timerCallback() override;
     void claimShiftWTarget() noexcept;
+    void rebuildTrackSelectButtons();
+    bool shouldShowTrackBar() const;
+    int getHeaderHeight() const;
     void buildPluginButtons();
     void selectPluginByIndex (int idx);
     void scheduleRebuildHostedEditor (int delayMs = 60);
@@ -55,6 +57,13 @@ private:
     juce::TextButton helperButton { "Start Helper" };
     juce::Label statusLabel;
 
+    // Stage 3: Shared Track ARA Selection Bar (for VocAlign Capture Guide/Dub & Melodyne multi-track!)
+    juce::Label trackBarLabel;
+    juce::OwnedArray<juce::TextButton> trackSelectButtons;
+    juce::TextButton shiftWTargetButton { "Shift+W Target" };
+    std::vector<SharedTrackInfo> cachedTrackList;
+    bool lastTrackBarVisible = false;
+
     // Embedded VST3 plugin editor (Melodyne / RePitch / VocAlign)
     std::unique_ptr<juce::AudioProcessorEditor> hostedEditor;
     juce::String lastErrorText;
@@ -67,6 +76,7 @@ private:
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     static constexpr int kToolbarHeight = 52;
+    static constexpr int kTrackBarHeight = 32;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ARABridgeEditor)
 };

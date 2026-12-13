@@ -663,12 +663,85 @@ struct ARAHostEngine::SharedARADocument
 
     struct TrackRefs
     {
+        int trackNumber = 1;
+        juce::String clipName;
         ARA::ARAAudioSourceRef sourceRef = nullptr;
         ARA::ARAAudioModificationRef modRef = nullptr;
+        ARA::ARAPlaybackRegionRef playbackRegionRef = nullptr;
+        ARA::ARARegionSequenceRef regionSequenceRef = nullptr;
+        double startSec = 0.0;
+        double durationSec = 0.0;
     };
+
+    // Guarded by docMutex — broadcasts ARA DAW selection (for VocAlign Capture Guide/Dub & Melodyne multi-track!)
+    void broadcastSelectionLocked (int targetTrackNum)
+    {
+        if (activeTrackRefs.empty())
+            return;
+
+        const TrackRefs* chosen = nullptr;
+        for (const auto& [engPtr, refs] : activeTrackRefs)
+        {
+            if (refs.trackNumber == targetTrackNum && refs.playbackRegionRef != nullptr)
+            {
+                chosen = &refs;
+                break;
+            }
+        }
+        if (chosen == nullptr)
+        {
+            for (const auto& [engPtr, refs] : activeTrackRefs)
+            {
+                if (refs.playbackRegionRef != nullptr)
+                {
+                    chosen = &refs;
+                    break;
+                }
+            }
+        }
+        if (chosen == nullptr)
+            return;
+
+        selectedTrackNumber.store (chosen->trackNumber);
+
+        const ARA::ARAPlaybackRegionRef regionRef = chosen->playbackRegionRef;
+        const ARA::ARARegionSequenceRef seqRef = chosen->regionSequenceRef;
+        const ARA::ARAContentTimeRange timeRange { chosen->startSec, chosen->durationSec };
+
+        ARA::ARAViewSelection selection {};
+        selection.structSize = ARA::kARAViewSelectionMinSize;
+        selection.playbackRegionRefsCount = 1;
+        selection.playbackRegionRefs = &regionRef;
+        selection.regionSequenceRefsCount = 1;
+        selection.regionSequenceRefs = &seqRef;
+        selection.timeRange = &timeRange;
+
+        for (const auto& [engPtr, ext] : memberExtensions)
+        {
+            if (ext == nullptr || ext->editorViewRef == nullptr || ext->editorViewInterface == nullptr)
+                continue;
+
+            auto* viewIface = ext->editorViewInterface;
+            auto viewRef = ext->editorViewRef;
+
+            if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifyHideRegionSequences)
+                && viewIface->notifyHideRegionSequences != nullptr)
+            {
+                viewIface->notifyHideRegionSequences (viewRef, 0, nullptr);
+            }
+
+            if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifySelection)
+                && viewIface->notifySelection != nullptr)
+            {
+                viewIface->notifySelection (viewRef, &selection);
+            }
+        }
+    }
 
     // Guarded by docMutex
     std::map<ARAHostEngine*, TrackRefs> activeTrackRefs;
+    std::map<ARAHostEngine*, const ARA::ARAPlugInExtensionInstance*> memberExtensions;
+    std::atomic<int> selectedTrackNumber { 0 };
 
     mutable std::mutex membersMutex;
     std::vector<ARAHostEngine*> members;
@@ -1256,6 +1329,11 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
     playbackRenderer = extInstance.getPlaybackRendererInterface();
     editorRenderer = extInstance.getEditorRendererInterface();
 
+    {
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        sharedDoc->memberExtensions[this] = rawExtensionInstance;
+    }
+
     // Configure buses and prepare AFTER ARA binding is complete!
     configureInnerBusLayoutLocked (prepareParams.numInputs, prepareParams.numOutputs);
     innerPlugin->setRateAndBufferSizeDetails (prepareParams.sampleRate, prepareParams.blockSize);
@@ -1282,41 +1360,18 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
 
 void ARAHostEngine::notifyEditorViewSelectionLocked()
 {
-    // Never notify selection when no audio context exists (Melodyne crashes on empty-doc notifySelection!)
-    if (araContext == nullptr || araContext->clip == nullptr || ! araContext->clip->isValid())
+    // Never notify selection when no audio context exists in the shared doc (Melodyne crashes on empty-doc notifySelection!)
+    if (sharedDoc == nullptr)
         return;
 
-    if (rawExtensionInstance == nullptr || rawExtensionInstance->editorViewRef == nullptr
-        || rawExtensionInstance->editorViewInterface == nullptr)
+    const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+    if (sharedDoc->activeTrackRefs.empty())
         return;
 
-    auto* viewIface = rawExtensionInstance->editorViewInterface;
-    auto viewRef = rawExtensionInstance->editorViewRef;
-
-    if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifyHideRegionSequences)
-        && viewIface->notifyHideRegionSequences != nullptr)
-    {
-        viewIface->notifyHideRegionSequences (viewRef, 0, nullptr);
-    }
-
-    if (viewIface->structSize >= ARA_IMPLEMENTED_STRUCT_SIZE (ARAEditorViewInterface, notifySelection)
-        && viewIface->notifySelection != nullptr)
-    {
-        const ARA::ARAPlaybackRegionRef regionRef = araContext->playbackRegion.getPlaybackRegion().getPluginRef();
-        const ARA::ARARegionSequenceRef seqRef = araContext->regionSequence.getPluginRef();
-        const ARA::ARAContentTimeRange timeRange { araContext->clip->startInPlaybackTime,
-                                                   araContext->clip->getDurationSeconds() };
-
-        ARA::ARAViewSelection selection {};
-        selection.structSize = ARA::kARAViewSelectionMinSize;
-        selection.playbackRegionRefsCount = 1;
-        selection.playbackRegionRefs = &regionRef;
-        selection.regionSequenceRefsCount = 1;
-        selection.regionSequenceRefs = &seqRef;
-        selection.timeRange = &timeRange;
-
-        viewIface->notifySelection (viewRef, &selection);
-    }
+    const int preferred = sharedDoc->selectedTrackNumber.load() > 0
+                              ? sharedDoc->selectedTrackNumber.load()
+                              : trackNumber.load();
+    sharedDoc->broadcastSelectionLocked (preferred);
 }
 
 void ARAHostEngine::detachAndDestroyContextLocked()
@@ -1372,6 +1427,11 @@ void ARAHostEngine::unloadPlugin()
 
     if (sharedDoc != nullptr)
     {
+        {
+            const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+            sharedDoc->memberExtensions.erase (this);
+            sharedDoc->activeTrackRefs.erase (this);
+        }
         sharedDoc->unregisterMember (this, trackNumber.load());
         sharedDoc.reset();
     }
@@ -1391,6 +1451,69 @@ juce::String ARAHostEngine::getSharedDocumentKey() const
 {
     const std::lock_guard<std::mutex> lock (configMutex);
     return sharedDoc != nullptr ? sharedDoc->registryKey : juce::String{};
+}
+
+std::vector<SharedTrackInfo> ARAHostEngine::getSharedTrackList() const
+{
+    std::vector<SharedTrackInfo> result;
+    std::shared_ptr<SharedARADocument> doc;
+    {
+        const std::lock_guard<std::mutex> lock (configMutex);
+        doc = sharedDoc;
+    }
+    if (doc == nullptr)
+        return result;
+
+    const std::lock_guard<std::mutex> docLock (doc->docMutex);
+    for (const auto& [engPtr, refs] : doc->activeTrackRefs)
+    {
+        SharedTrackInfo info;
+        info.trackNumber = refs.trackNumber;
+        info.clipName = refs.clipName;
+        info.hasAudio = (refs.playbackRegionRef != nullptr);
+        result.push_back (std::move (info));
+    }
+
+    std::sort (result.begin(), result.end(), [] (const SharedTrackInfo& a, const SharedTrackInfo& b)
+    {
+        return a.trackNumber < b.trackNumber;
+    });
+    return result;
+}
+
+int ARAHostEngine::getSelectedTrackNumber() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    return sharedDoc != nullptr ? sharedDoc->selectedTrackNumber.load() : 0;
+}
+
+void ARAHostEngine::selectTrackInSharedDocument (int targetTrackNumber)
+{
+    std::shared_ptr<SharedARADocument> doc;
+    {
+        const std::lock_guard<std::mutex> lock (configMutex);
+        doc = sharedDoc;
+    }
+    if (doc == nullptr)
+        return;
+
+    const std::lock_guard<std::mutex> docLock (doc->docMutex);
+    doc->broadcastSelectionLocked (targetTrackNumber);
+}
+
+juce::String ARAHostEngine::getDebugRoleSummary() const
+{
+    const std::lock_guard<std::mutex> lock (configMutex);
+    if (rawExtensionInstance == nullptr)
+        return "ext=NULL";
+    const bool hasPB = rawExtensionInstance->playbackRendererRef != nullptr;
+    const bool hasER = rawExtensionInstance->editorRendererRef != nullptr;
+    const bool hasEV = rawExtensionInstance->editorViewRef != nullptr && rawExtensionInstance->editorViewInterface != nullptr;
+    const bool hasNS = hasEV && rawExtensionInstance->editorViewInterface->notifySelection != nullptr;
+    return juce::String ("pb=") + (hasPB ? "1" : "0")
+         + " er=" + (hasER ? "1" : "0")
+         + " ev=" + (hasEV ? "1" : "0")
+         + " notifySel=" + (hasNS ? "1" : "0");
 }
 
 float ARAHostEngine::getAnalysisProgress() const
@@ -1618,13 +1741,19 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
 
     if (araContext != nullptr)
     {
-        sharedDoc->activeTrackRefs[this] = {
-            araContext->audioSource.getPluginRef(),
-            araContext->audioModification.getModification().getPluginRef()
-        };
+        SharedARADocument::TrackRefs refs;
+        refs.trackNumber = tNum;
+        refs.clipName = currentClip->name;
+        refs.sourceRef = araContext->audioSource.getPluginRef();
+        refs.modRef = araContext->audioModification.getModification().getPluginRef();
+        refs.playbackRegionRef = araContext->playbackRegion.getPlaybackRegion().getPluginRef();
+        refs.regionSequenceRef = araContext->regionSequence.getPluginRef();
+        refs.startSec = currentClip->startInPlaybackTime;
+        refs.durationSec = currentClip->getDurationSeconds();
+        sharedDoc->activeTrackRefs[this] = std::move (refs);
+        sharedDoc->broadcastSelectionLocked (tNum);
     }
 
-    notifyEditorViewSelectionLocked();
     hasActiveAudio.store (true);
     return restoreOk;
 }
@@ -1654,6 +1783,8 @@ bool ARAHostEngine::setAudioClipStartTime (double newStartSeconds)
         auto& dc = sharedDoc->documentController->getDocumentController();
         const juce::ARAEditGuard editGuard (dc);
         araContext->playbackRegion.updateStartInPlaybackTime (dc, currentClip->startInPlaybackTime);
+        if (auto it = sharedDoc->activeTrackRefs.find (this); it != sharedDoc->activeTrackRefs.end())
+            it->second.startSec = currentClip->startInPlaybackTime;
     }
 
     return true;

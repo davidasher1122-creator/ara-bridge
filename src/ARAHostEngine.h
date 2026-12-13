@@ -20,6 +20,13 @@ struct ARABundleCandidate
     juce::File bundleFile;
 };
 
+struct SharedTrackInfo
+{
+    int trackNumber = 1;
+    juce::String clipName;
+    bool hasAudio = false;
+};
+
 struct AudioClipData
 {
     juce::AudioBuffer<float> buffer;
@@ -161,6 +168,10 @@ public:
     int getSharedMemberCount() const;
     int getTrackNumber() const noexcept { return trackNumber.load(); }
     juce::String getSharedDocumentKey() const;
+    std::vector<SharedTrackInfo> getSharedTrackList() const;
+    int getSelectedTrackNumber() const;
+    void selectTrackInSharedDocument (int targetTrackNumber);
+    juce::String getDebugRoleSummary() const;
 
     // Call periodically on the message thread (e.g. 60Hz) to execute loop wrap MMC locates
     void pumpPendingTransportCommands();

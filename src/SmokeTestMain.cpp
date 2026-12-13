@@ -54,7 +54,8 @@ int main()
             std::cerr << "  [FAIL] loadPlugin: " << err << std::endl;
             continue;
         }
-        std::cout << "  [PASS] Loaded & bound ARA2: " << engine.getStatusText() << std::endl;
+        std::cout << "  [PASS] Loaded & bound ARA2: " << engine.getStatusText()
+                  << " (" << engine.getDebugRoleSummary() << ")" << std::endl;
 
         // Test EXACT Logic Pro sequence: open editor, keep it alive, pump idle blocks, THEN load a MONO audio clip!
         {

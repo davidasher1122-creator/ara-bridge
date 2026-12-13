@@ -143,6 +143,20 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     statusLabel.setColour (juce::Label::textColourId, juce::Colour (0xffc8d1dc));
     addAndMakeVisible (statusLabel);
 
+    // Stage 3: Shared Track Selection Bar (shown when VocAlign is loaded or >=2 tracks are linked)
+    trackBarLabel.setText ("ARA Select:", juce::dontSendNotification);
+    trackBarLabel.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+    trackBarLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9db1c7));
+    addChildComponent (trackBarLabel);
+
+    shiftWTargetButton.setTooltip ("Which ARA Bridge window receives Shift+W from Logic Pro");
+    shiftWTargetButton.onClick = [this]
+    {
+        claimShiftWTarget();
+        updateToolbarState();
+    };
+    addChildComponent (shiftWTargetButton);
+
     // Synchronous teardown BEFORE mutating ARA context; DEFERRED rebuild AFTER (gives Melodyne's Cocoa view 60ms to drain!)
     bridgeProcessor.onBeforeHostedMutation = [this]
     {
@@ -198,11 +212,98 @@ void ARABridgeEditor::claimShiftWTarget() noexcept
 void ARABridgeEditor::mouseDown (const juce::MouseEvent&)
 {
     claimShiftWTarget();
+    updateToolbarState();
 }
 
-void ARABridgeEditor::mouseEnter (const juce::MouseEvent&)
+bool ARABridgeEditor::shouldShowTrackBar() const
 {
-    claimShiftWTarget();
+    const auto& eng = bridgeProcessor.getEngine();
+    if (! eng.isARABound())
+        return false;
+
+    if (eng.getSharedMemberCount() > 1)
+        return true;
+
+    return eng.getLoadedPluginDescription().name.containsIgnoreCase ("VocAlign");
+}
+
+int ARABridgeEditor::getHeaderHeight() const
+{
+    return kToolbarHeight + (shouldShowTrackBar() ? kTrackBarHeight : 0);
+}
+
+void ARABridgeEditor::rebuildTrackSelectButtons()
+{
+    auto tracks = bridgeProcessor.getEngine().getSharedTrackList();
+    bool listChanged = (tracks.size() != cachedTrackList.size());
+    if (! listChanged)
+    {
+        for (size_t i = 0; i < tracks.size(); ++i)
+        {
+            if (tracks[i].trackNumber != cachedTrackList[i].trackNumber
+                || tracks[i].clipName != cachedTrackList[i].clipName
+                || tracks[i].hasAudio != cachedTrackList[i].hasAudio)
+            {
+                listChanged = true;
+                break;
+            }
+        }
+    }
+
+    const bool showBar = shouldShowTrackBar();
+    const bool barVisChanged = (showBar != lastTrackBarVisible);
+
+    if (listChanged)
+    {
+        cachedTrackList = std::move (tracks);
+        trackSelectButtons.clear();
+
+        for (const auto& t : cachedTrackList)
+        {
+            const juce::String shortClip = t.clipName.length() > 16
+                ? (t.clipName.substring (0, 15) + "...")
+                : t.clipName;
+            auto* btn = new juce::TextButton ("T" + juce::String (t.trackNumber) + ": " + shortClip);
+            btn->setTooltip ("Select T" + juce::String (t.trackNumber) + " (" + t.clipName
+                             + ") as the active ARA region (then click Capture Guide or Capture Dub in VocAlign!)");
+            btn->getProperties().set ("trackNum", t.trackNumber);
+            const int tNum = t.trackNumber;
+            btn->onClick = [this, tNum]
+            {
+                claimShiftWTarget();
+                bridgeProcessor.getEngine().selectTrackInSharedDocument (tNum);
+                updateToolbarState();
+            };
+            addChildComponent (btn);
+            trackSelectButtons.add (btn);
+        }
+    }
+
+    if (listChanged || barVisChanged)
+    {
+        lastTrackBarVisible = showBar;
+        trackBarLabel.setVisible (showBar);
+        shiftWTargetButton.setVisible (showBar);
+        for (auto* btn : trackSelectButtons)
+            btn->setVisible (showBar);
+        resized();
+        repaint();
+    }
+
+    const int selectedTrack = bridgeProcessor.getEngine().getSelectedTrackNumber();
+    for (auto* btn : trackSelectButtons)
+    {
+        const int tNum = static_cast<int> (btn->getProperties()["trackNum"]);
+        if (tNum == selectedTrack)
+            btn->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1f6feb));
+        else
+            btn->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff30363d));
+    }
+
+    const bool isTarget = (gActiveShiftWEditorId.load() == editorInstanceId);
+    shiftWTargetButton.setButtonText (isTarget ? "Shift+W: THIS" : "Use for Shift+W");
+    shiftWTargetButton.setColour (juce::TextButton::buttonColourId,
+                                  isTarget ? juce::Colour (0xff238636) : juce::Colour (0xff484f58));
 }
 
 void ARABridgeEditor::buildPluginButtons()
@@ -241,6 +342,7 @@ void ARABridgeEditor::buildPluginButtons()
 
 void ARABridgeEditor::selectPluginByIndex (int idx)
 {
+    claimShiftWTarget();
     const auto& bundles = bridgeProcessor.getAvailableBundles();
     if (idx < 0 || idx >= bundles.size())
         return;
@@ -273,8 +375,8 @@ void ARABridgeEditor::rebuildHostedEditorNow()
     if (! bridgeProcessor.getEngine().hasLoadedPlugin())
         return;
 
-    // Never attach Melodyne/RePitch IPlugView to an unshown or zero-sized ViewBridge NSView!
-    auto contentArea = getLocalBounds().withTrimmedTop (kToolbarHeight);
+    // Never attach Melodyne/RePitch/VocAlign IPlugView to an unshown or zero-sized ViewBridge NSView!
+    auto contentArea = getLocalBounds().withTrimmedTop (getHeaderHeight());
     if (! isShowing() || contentArea.getWidth() < 100 || contentArea.getHeight() < 100)
     {
         scheduleRebuildHostedEditor (60);
@@ -290,7 +392,13 @@ void ARABridgeEditor::rebuildHostedEditorNow()
         resized();
 
         juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
-        juce::Timer::callAfterDelay (40, [safeThis]
+        juce::Timer::callAfterDelay (60, [safeThis]
+        {
+            if (safeThis != nullptr)
+                safeThis->bridgeProcessor.getEngine().notifyHostedEditorAttached();
+        });
+        // Second selection notify once slow-initializing UIs (VocAlign 6 Pro) finish building their editor view
+        juce::Timer::callAfterDelay (300, [safeThis]
         {
             if (safeThis != nullptr)
                 safeThis->bridgeProcessor.getEngine().notifyHostedEditorAttached();
@@ -488,6 +596,7 @@ void ARABridgeEditor::updateToolbarState()
     }
 
     statusLabel.setText (status, juce::dontSendNotification);
+    rebuildTrackSelectButtons();
 }
 
 void ARABridgeEditor::timerCallback()
@@ -508,9 +617,20 @@ void ARABridgeEditor::paint (juce::Graphics& g)
     g.drawLine (0.0f, static_cast<float> (kToolbarHeight - 1),
                 static_cast<float> (getWidth()), static_cast<float> (kToolbarHeight - 1), 1.0f);
 
+    const int headerH = getHeaderHeight();
+    if (headerH > kToolbarHeight)
+    {
+        auto trackBarArea = juce::Rectangle<int> (0, kToolbarHeight, getWidth(), kTrackBarHeight);
+        g.setColour (juce::Colour (0xff191e26));
+        g.fillRect (trackBarArea);
+        g.setColour (juce::Colour (0xff343c47));
+        g.drawLine (0.0f, static_cast<float> (headerH - 1),
+                    static_cast<float> (getWidth()), static_cast<float> (headerH - 1), 1.0f);
+    }
+
     if (hostedEditor == nullptr)
     {
-        auto contentArea = getLocalBounds().withTrimmedTop (kToolbarHeight);
+        auto contentArea = getLocalBounds().withTrimmedTop (headerH);
         g.setColour (juce::Colour (0xff8b949e));
         g.setFont (juce::FontOptions (15.5f));
 
@@ -576,6 +696,26 @@ void ARABridgeEditor::resized()
     toolbar.removeFromLeft (8);
 
     statusLabel.setBounds (toolbar);
+
+    if (shouldShowTrackBar())
+    {
+        auto trackBar = area.removeFromTop (kTrackBarHeight).reduced (8, 4);
+        trackBarLabel.setBounds (trackBar.removeFromLeft (80));
+        trackBar.removeFromLeft (4);
+
+        shiftWTargetButton.setBounds (trackBar.removeFromRight (118));
+        trackBar.removeFromRight (8);
+
+        for (auto* btn : trackSelectButtons)
+        {
+            const int w = std::min (150, std::max (86, trackBar.getWidth()));
+            if (w >= 70)
+            {
+                btn->setBounds (trackBar.removeFromLeft (w));
+                trackBar.removeFromLeft (4);
+            }
+        }
+    }
 
     if (hostedEditor != nullptr)
         hostedEditor->setBounds (area);
