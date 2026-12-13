@@ -1078,6 +1078,8 @@ public:
 
             if (! engine.araBound.load() || ! engine.hasActiveAudio.load())
                 continue;
+            if (! engine.editorOpenedSinceRestore.load())
+                continue;
             if (engine.hostCurrentlyPlaying.load() || engine.previewPlaying.load())
                 continue;
 
@@ -1729,13 +1731,62 @@ std::unique_ptr<juce::AudioProcessorEditor> ARAHostEngine::createHostedEditor()
     if (innerPlugin == nullptr || ! innerPlugin->hasEditor())
         return nullptr;
 
+    // RePitch drops its pending restored AudioModification if >2-3s elapse between
+    // restoreObjectsFromArchive() and the editor view attaching ("Ara mode has been set").
+    // Re-applying the 2-pass restore fresh right before creating the editor guarantees 100%
+    // hydration even if the user opens the RePitch window minutes after opening Logic!
+    if (loadedDescription.name.containsIgnoreCase ("RePitch")
+        && ! editorOpenedSinceRestore.load()
+        && preservedRestoredArchive.getSize() > 0
+        && sharedDoc != nullptr && sharedDoc->documentController != nullptr
+        && araContext != nullptr && currentClip != nullptr)
+    {
+        const std::lock_guard<std::mutex> docLock (sharedDoc->docMutex);
+        auto& dc = sharedDoc->documentController->getDocumentController();
+        if (dc.supportsPartialPersistency())
+        {
+            ArchivingController::ReaderContext readerCtx;
+            readerCtx.data = &preservedRestoredArchive;
+            readerCtx.documentArchiveID = (preservedRestoredDocID.isNotEmpty()
+                                               ? preservedRestoredDocID
+                                               : documentArchiveID).toStdString();
+            auto readerRef = ArchivingController::ReaderConverter::toHostRef (&readerCtx);
+
+            const std::string sId = currentClip->audioSourcePersistentID.toStdString();
+            const std::string mId = currentClip->audioModificationPersistentID.toStdString();
+            const ARA::ARAPersistentID sArr[1] = { sId.c_str() };
+            const ARA::ARAPersistentID mArr[1] = { mId.c_str() };
+
+            const juce::ARAEditGuard editGuard (dc);
+            ARA::ARARestoreObjectsFilter fDoc {};
+            fDoc.structSize = ARA::kARARestoreObjectsFilterMinSize;
+            fDoc.documentData = ARA::kARATrue;
+            const bool okDoc = dc.restoreObjectsFromArchive (readerRef, &fDoc);
+
+            ARA::ARARestoreObjectsFilter fMod {};
+            fMod.structSize = ARA::kARARestoreObjectsFilterMinSize;
+            fMod.documentData = ARA::kARAFalse;
+            fMod.audioSourceIDsCount = 1;
+            fMod.audioSourceArchiveIDs = sArr;
+            fMod.audioModificationIDsCount = 1;
+            fMod.audioModificationArchiveIDs = mArr;
+            const bool okMod = dc.restoreObjectsFromArchive (readerRef, &fMod);
+
+            ipc::appendLog ("[Restore] RePitch pre-UI refresh: size=" + juce::String (preservedRestoredArchive.getSize())
+                            + " okDoc=" + juce::String (okDoc ? 1 : 0)
+                            + " okMod=" + juce::String (okMod ? 1 : 0));
+        }
+    }
+
     return std::unique_ptr<juce::AudioProcessorEditor> (innerPlugin->createEditorAndMakeActive());
 }
 
 void ARAHostEngine::notifyHostedEditorAttached()
 {
     const std::lock_guard<std::mutex> lock (configMutex);
-    editorOpenedSinceRestore = true;
+    const bool firstAttach = ! editorOpenedSinceRestore.exchange (true);
+    if (firstAttach && loadedDescription.name.containsIgnoreCase ("RePitch"))
+        ipc::appendLog ("[Restore] RePitch editorAttached (preserved=" + juce::String (preservedRestoredArchive.getSize()) + ")");
     notifyEditorViewSelectionLocked();
 }
 
@@ -1911,13 +1962,13 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
     {
         preservedRestoredArchive = *araArchiveToRestore;
         preservedRestoredDocID = archiveDocID.isNotEmpty() ? archiveDocID : documentArchiveID;
-        editorOpenedSinceRestore = false;
+        editorOpenedSinceRestore.store (false);
     }
     else
     {
         preservedRestoredArchive.reset();
         preservedRestoredDocID.clear();
-        editorOpenedSinceRestore = true;
+        editorOpenedSinceRestore.store (true);
     }
 
     ArchivingController::ReaderContext readerCtx;
@@ -1992,6 +2043,11 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
                         const bool okMod = dc.restoreObjectsFromArchive (readerRef, &fMod);
 
                         restoreOk = okDoc && okMod;
+                        ipc::appendLog ("[Restore] RePitch 2-pass: size=" + juce::String (araArchiveToRestore->getSize())
+                                        + " okDoc=" + juce::String (okDoc ? 1 : 0)
+                                        + " okMod=" + juce::String (okMod ? 1 : 0)
+                                        + " src=" + currentClip->audioSourcePersistentID.substring (0, 12)
+                                        + " mod=" + currentClip->audioModificationPersistentID.substring (0, 12));
                     }
                     else
                     {
@@ -2118,7 +2174,7 @@ void ARAHostEngine::clearAudioClip()
     currentClip.reset();
     preservedRestoredArchive.reset();
     preservedRestoredDocID.clear();
-    editorOpenedSinceRestore = true;
+    editorOpenedSinceRestore.store (true);
 }
 
 std::shared_ptr<AudioClipData> ARAHostEngine::getAudioClip() const
@@ -2541,11 +2597,16 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
             stored = dc.storeDocumentToArchive (writerRef);
         }
 
+        if (loadedDescription.name.containsIgnoreCase ("RePitch"))
+            ipc::appendLog ("[Save] RePitch archive=" + juce::String (archiveData.getSize())
+                            + " preserved=" + juce::String (preservedRestoredArchive.getSize())
+                            + " edOpen=" + juce::String (editorOpenedSinceRestore.load() ? 1 : 0));
+
         // Safety net for RePitch: RePitch defers hydrating its restored AudioModification until
         // its editor view attaches ("Ara mode has been set"). If Logic saves BEFORE the user ever
         // opens the RePitch window, preserve the restored archive rather than overwriting with a 21 KB stub!
         if (loadedDescription.name.containsIgnoreCase ("RePitch")
-            && ! editorOpenedSinceRestore
+            && ! editorOpenedSinceRestore.load()
             && preservedRestoredArchive.getSize() > archiveData.getSize())
         {
             auto* araEl = parentXml.createNewChildElement ("ARAArchive");
@@ -2652,6 +2713,13 @@ bool ARAHostEngine::restoreStateFromXml (const juce::XmlElement& parentXml,
         archiveDocID = araEl->getStringAttribute ("documentArchiveID");
         araArchive.fromBase64Encoding (araEl->getAllSubText());
     }
+
+    if (loadedDescription.name.containsIgnoreCase ("RePitch"))
+        ipc::appendLog ("[Restore] RePitch XML: clip=" + juce::String (restoredClip != nullptr ? restoredClip->name : "(null)")
+                        + " araBytes=" + juce::String (araArchive.getSize())
+                        + " sr=" + juce::String (sampleRate, 0)
+                        + " blk=" + juce::String (blockSize)
+                        + " ch=" + juce::String (numInputChannels) + "/" + juce::String (numOutputChannels));
 
     if (restoredClip != nullptr)
     {

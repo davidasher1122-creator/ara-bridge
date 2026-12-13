@@ -276,7 +276,7 @@ private:
     // the RePitch window, keep the restored archive intact so Cmd+S can never overwrite it with a 21 KB stub.
     juce::MemoryBlock preservedRestoredArchive;
     juce::String preservedRestoredDocID;
-    bool editorOpenedSinceRestore = false;
+    std::atomic<bool> editorOpenedSinceRestore { true };
 
     // Multi-track shared document identity
     std::atomic<bool> sharedDocumentMode { true };

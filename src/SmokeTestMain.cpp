@@ -16,14 +16,24 @@ int main (int argc, char* argv[])
             std::cerr << "Failed to parse replay XML" << std::endl;
             return 1;
         }
-        arabridge::ARAHostEngine e1;
-        juce::String err1;
+        arabridge::ARAHostEngine e0, e1;
+        juce::String err0, err1;
+        // Load Melodyne Inst 1 in same process (exact Logic Pro setup!)
+        auto melFile = juce::File ("/Users/davidasher/.gemini/antigravity/brain/898cb197-a155-4afa-bfbb-12a912062331/scratch/project_inst_1.xml");
+        if (auto xml0 = juce::XmlDocument::parse (melFile))
+        {
+            bool ok0 = e0.restoreStateFromXml (*xml0, 44100.0, 512, 2, 2, err0);
+            std::cout << "  Melodyne Inst 1 ok=" << ok0 << " err=" << err0 << std::endl;
+        }
         std::cout << "Replaying single instance: " << argv[2] << std::endl;
         auto* inAra = xml1->getChildByName ("ARAArchive");
         std::cout << "  Input ARAArchive b64 len=" << (inAra != nullptr ? inAra->getAllSubText().length() : 0) << std::endl;
 
-        bool ok1 = e1.restoreStateFromXml (*xml1, 44100.0, 512, 1, 1, err1);
-        std::cout << "  restoreStateFromXml ok=" << ok1 << " err=" << err1 << std::endl;
+        // Exact Logic Pro log telemetry: sr=44100, blk=1024, ch=1/1, followed by 5s wait before editor attaches!
+        bool ok1 = e1.restoreStateFromXml (*xml1, 44100.0, 1024, 1, 1, err1);
+        std::cout << "  restoreStateFromXml (44100, 1024, 1, 1) ok=" << ok1 << " err=" << err1 << std::endl;
+
+        CFRunLoopRunInMode (kCFRunLoopDefaultMode, 5.0, false);
 
         juce::XmlElement reSavedBefore ("ReSavedBefore");
         e1.saveStateToXml (reSavedBefore);
