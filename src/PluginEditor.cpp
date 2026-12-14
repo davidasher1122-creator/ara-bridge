@@ -9,6 +9,7 @@ namespace
     std::atomic<uint64_t> gNextEditorId { 1 };
     std::atomic<uint64_t> gActiveShiftWEditorId { 0 };
     std::atomic<juce::int64> gGlobalConsumedInboxSeq { 0 };
+    std::atomic<int> gOpenEditorCount { 0 };
 
     juce::String formatTimeSeconds (double seconds)
     {
@@ -44,6 +45,8 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     while (initialSeq > prevGlobal && ! gGlobalConsumedInboxSeq.compare_exchange_weak (prevGlobal, initialSeq)) {}
 
     claimShiftWTarget();
+    gOpenEditorCount.fetch_add (1);
+    ipc::touchEditorActiveHeartbeat (true);
 
     // Local preview / MMC Play-Stop toggle button
     playPreviewButton.onClick = [this]
@@ -198,6 +201,8 @@ ARABridgeEditor::~ARABridgeEditor()
     stopTimer();
     uint64_t expected = editorInstanceId;
     gActiveShiftWEditorId.compare_exchange_strong (expected, 0);
+    if (gOpenEditorCount.fetch_sub (1) <= 1)
+        ipc::clearEditorActiveHeartbeat();
     bridgeProcessor.onBeforeHostedMutation = nullptr;
     bridgeProcessor.onAfterHostedMutation = nullptr;
     bridgeProcessor.onStateChanged = nullptr;
@@ -603,6 +608,8 @@ void ARABridgeEditor::updateToolbarState()
 
 void ARABridgeEditor::timerCallback()
 {
+    if (isShowing())
+        ipc::touchEditorActiveHeartbeat (false);
     pollShiftWInbox();
     updateToolbarState();
 }

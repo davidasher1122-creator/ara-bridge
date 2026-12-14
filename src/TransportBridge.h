@@ -37,6 +37,18 @@ namespace ipc
         return f;
     }
 
+    inline juce::File getEditorActiveFile()
+    {
+        static const juce::File f = getAppSupportDir().getChildFile ("editor_active.txt");
+        return f;
+    }
+
+    inline juce::File getHelperSettingsFile()
+    {
+        static const juce::File f = getAppSupportDir().getChildFile ("helper_settings.xml");
+        return f;
+    }
+
     inline juce::File getLogFile()
     {
         auto dir = juce::File::getSpecialLocation (juce::File::userHomeDirectory)
@@ -58,6 +70,36 @@ namespace ipc
 
         const auto ageMs = juce::Time::currentTimeMillis() - hb.getLastModificationTime().toMilliseconds();
         return ageMs >= -2000 && ageMs < 6000;
+    }
+
+    inline void touchEditorActiveHeartbeat (bool force = false)
+    {
+        static std::atomic<juce::int64> lastTouchMs { 0 };
+        const auto now = juce::Time::currentTimeMillis();
+        auto prev = lastTouchMs.load();
+        if (! force && (now - prev) < 800)
+            return;
+
+        if (force || lastTouchMs.compare_exchange_strong (prev, now))
+        {
+            lastTouchMs.store (now);
+            getEditorActiveFile().replaceWithText (juce::String (now));
+        }
+    }
+
+    inline void clearEditorActiveHeartbeat()
+    {
+        getEditorActiveFile().deleteFile();
+    }
+
+    inline bool isAnyARABridgeEditorActive()
+    {
+        const auto f = getEditorActiveFile();
+        if (! f.existsAsFile())
+            return false;
+
+        const auto ageMs = juce::Time::currentTimeMillis() - f.getLastModificationTime().toMilliseconds();
+        return ageMs >= -2000 && ageMs < 2500;
     }
 
     // Reusable non-blocking localhost UDP sender (zero per-call socket creation or disk I/O)

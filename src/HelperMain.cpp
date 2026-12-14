@@ -155,13 +155,41 @@ public:
 
         infoLabel.setText (
             "1. Logic Pro -> Settings -> Audio -> Audio File Editor -> External Sample Editor: select 'ARA Bridge Helper.app'\n"
-            "   (Click any vocal region in Logic and press Shift+W to load it straight into ARA Bridge!)\n"
+            "   (Shift+W routes to ARA Bridge when its window is open, or automatically forwards to your Fallback Editor below!)\n"
             "2. Logic Pro -> File -> Project Settings -> Synchronization -> MIDI -> enable 'Listen to MMC Input'\n"
-            "   (Closing this window keeps Helper running in the background for MMC & Shift+W. Press Cmd+Q to quit.)",
+            "   (Closing this window keeps Helper running in the background. Press Cmd+Q to quit.)",
             juce::dontSendNotification);
         infoLabel.setFont (juce::FontOptions (12.0f));
         infoLabel.setColour (juce::Label::textColourId, juce::Colour (0xffb6c2cf));
         addAndMakeVisible (infoLabel);
+
+        fallbackTitleLabel.setText ("Fallback Editor:", juce::dontSendNotification);
+        fallbackTitleLabel.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        fallbackTitleLabel.setColour (juce::Label::textColourId, juce::Colour (0xffc9d1d9));
+        addAndMakeVisible (fallbackTitleLabel);
+
+        fallbackValueLabel.setFont (juce::FontOptions (12.0f));
+        fallbackValueLabel.setColour (juce::Label::textColourId, juce::Colour (0xff79c0ff));
+        fallbackValueLabel.setColour (juce::Label::backgroundColourId, juce::Colour (0xff0e1116));
+        fallbackValueLabel.setColour (juce::Label::outlineColourId, juce::Colour (0xff30363d));
+        fallbackValueLabel.setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (fallbackValueLabel);
+
+        chooseFallbackBtn.onClick = [this] { chooseFallbackEditorApp(); };
+        clearFallbackBtn.onClick = [this]
+        {
+            fallbackEditorApp = juce::File();
+            fallbackExplicitlyCleared = true;
+            saveSettings();
+            updateFallbackUI();
+            appendLogLine ("Cleared Fallback Editor (Shift+W will always route to ARA Bridge)");
+        };
+        addAndMakeVisible (chooseFallbackBtn);
+        addAndMakeVisible (clearFallbackBtn);
+
+        routeStatusLabel.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        routeStatusLabel.setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (routeStatusLabel);
 
         testPlayBtn.onClick = [this] { if (server) server->sendPlay(); };
         testStopBtn.onClick = [this] { if (server) server->sendStop(); };
@@ -181,6 +209,7 @@ public:
             {
                 const int fps = fpsSelector.getSelectedId();
                 server->setFrameRateFps (fps > 0 ? fps : 25);
+                saveSettings();
                 appendLogLine ("Set MMC frame rate to " + juce::String (fps) + " fps");
             }
         };
@@ -196,9 +225,12 @@ public:
 
         server = std::make_unique<UdpMmcServer> ([this] (const juce::String& line) { appendLogLine (line); });
 
+        loadSettings();
+        updateFallbackUI();
+
         writeHeartbeat();
-        startTimer (2000);
-        setSize (620, 320);
+        startTimer (1000);
+        setSize (680, 390);
     }
 
     ~HelperMainComponent() override
@@ -213,11 +245,40 @@ public:
         if (! file.existsAsFile())
             return;
 
-        arabridge::ipc::writeInboxAudioFile (file);
-        appendLogLine ("Shift+W -> Sent to ARA Bridge: " + file.getFileName());
+        const bool araWindowOpen = arabridge::ipc::isAnyARABridgeEditorActive();
+        const bool hasFallback = fallbackEditorApp.exists();
 
-        // Immediately hide Helper so Logic Pro stays frontmost and ARA Bridge loads the audio seamlessly
-        juce::Timer::callAfterDelay (30, [] { juce::Process::hide(); });
+        if (araWindowOpen || ! hasFallback)
+        {
+            arabridge::ipc::writeInboxAudioFile (file);
+            appendLogLine ("Shift+W -> ARA Bridge: " + file.getFileName());
+            // Hide Helper immediately so Logic Pro stays frontmost and ARA Bridge loads seamlessly
+            juce::Timer::callAfterDelay (30, [] { juce::Process::hide(); });
+            return;
+        }
+
+        // Smart pass-through: no ARA Bridge window is open -> forward straight to Fallback Editor (e.g. iZotope RX)!
+        juce::Process::hide();
+        juce::ChildProcess launcher;
+        const juce::StringArray cmd {
+            "/usr/bin/open",
+            "-a",
+            fallbackEditorApp.getFullPathName(),
+            file.getFullPathName()
+        };
+        const bool launched = launcher.start (cmd);
+        const auto appName = fallbackEditorApp.getFileNameWithoutExtension();
+
+        if (launched)
+        {
+            appendLogLine ("Shift+W -> Fallback (" + appName + "): " + file.getFileName());
+            arabridge::ipc::appendLog ("Shift+W -> Fallback (" + appName + "): " + file.getFullPathName());
+        }
+        else
+        {
+            appendLogLine ("WARNING: Failed launching " + appName + " — falling back to ARA Bridge inbox");
+            arabridge::ipc::writeInboxAudioFile (file);
+        }
     }
 
     void paint (juce::Graphics& g) override
@@ -230,7 +291,20 @@ public:
         auto area = getLocalBounds().reduced (14);
         titleLabel.setBounds (area.removeFromTop (28));
         area.removeFromTop (4);
-        infoLabel.setBounds (area.removeFromTop (76));
+        infoLabel.setBounds (area.removeFromTop (72));
+        area.removeFromTop (8);
+
+        auto fbRow = area.removeFromTop (28);
+        fallbackTitleLabel.setBounds (fbRow.removeFromLeft (106));
+        fbRow.removeFromLeft (4);
+        clearFallbackBtn.setBounds (fbRow.removeFromRight (56));
+        fbRow.removeFromRight (6);
+        chooseFallbackBtn.setBounds (fbRow.removeFromRight (102));
+        fbRow.removeFromRight (6);
+        fallbackValueLabel.setBounds (fbRow);
+
+        area.removeFromTop (6);
+        routeStatusLabel.setBounds (area.removeFromTop (22));
         area.removeFromTop (8);
 
         auto btnRow = area.removeFromTop (30);
@@ -247,7 +321,175 @@ public:
     }
 
 private:
-    void timerCallback() override { writeHeartbeat(); }
+    void timerCallback() override
+    {
+        writeHeartbeat();
+        updateFallbackUI();
+    }
+
+    static juce::File autoDetectDefaultFallbackEditor()
+    {
+        juce::File appsDir ("/Applications");
+        if (! appsDir.isDirectory())
+            return {};
+
+        // Prefer the newest iZotope RX Audio Editor (e.g. "iZotope RX 12 Audio Editor.app" > "iZotope RX 11..." > "iZotope RX Audio Editor.app")
+        juce::Array<juce::File> rxApps;
+        for (const auto& entry : juce::RangedDirectoryIterator (appsDir, false, "*.app", juce::File::findDirectories))
+        {
+            const auto f = entry.getFile();
+            const auto lower = f.getFileName().toLowerCase();
+            if (lower.contains ("izotope rx") && lower.contains ("audio editor"))
+                rxApps.add (f);
+        }
+
+        if (rxApps.isEmpty())
+            return {};
+
+        // Extract numeric version if present so RX 12 beats RX 9 / unversioned
+        auto versionScore = [] (const juce::File& f) -> int
+        {
+            const auto name = f.getFileName();
+            int best = 0;
+            juce::String digits;
+            for (int i = 0; i < name.length(); ++i)
+            {
+                const auto ch = name[i];
+                if (juce::CharacterFunctions::isDigit (ch))
+                    digits += ch;
+                else if (digits.isNotEmpty())
+                {
+                    best = std::max (best, digits.getIntValue());
+                    digits.clear();
+                }
+            }
+            if (digits.isNotEmpty())
+                best = std::max (best, digits.getIntValue());
+            return best;
+        };
+
+        juce::File best = rxApps.getReference (0);
+        int bestVer = versionScore (best);
+        for (const auto& f : rxApps)
+        {
+            const int v = versionScore (f);
+            if (v > bestVer)
+            {
+                best = f;
+                bestVer = v;
+            }
+        }
+        return best;
+    }
+
+    void loadSettings()
+    {
+        const auto f = arabridge::ipc::getHelperSettingsFile();
+        bool loadedXml = false;
+
+        if (f.existsAsFile())
+        {
+            if (auto xml = juce::XmlDocument::parse (f))
+            {
+                if (xml->hasTagName ("ARABridgeHelperSettings"))
+                {
+                    loadedXml = true;
+                    const int fps = xml->getIntAttribute ("fps", 25);
+                    fpsSelector.setSelectedId (fps, juce::dontSendNotification);
+                    if (server != nullptr)
+                        server->setFrameRateFps (fps > 0 ? fps : 25);
+
+                    fallbackExplicitlyCleared = xml->getBoolAttribute ("fallbackCleared", false);
+                    const auto fbPath = xml->getStringAttribute ("fallbackEditorPath");
+                    if (fbPath.isNotEmpty())
+                        fallbackEditorApp = juce::File (fbPath);
+                }
+            }
+        }
+
+        if (! loadedXml || (! fallbackExplicitlyCleared && ! fallbackEditorApp.exists()))
+        {
+            const auto detected = autoDetectDefaultFallbackEditor();
+            if (detected.exists())
+            {
+                fallbackEditorApp = detected;
+                saveSettings();
+                appendLogLine ("Auto-detected Fallback Editor: " + fallbackEditorApp.getFileName());
+            }
+        }
+        else if (fallbackEditorApp.exists())
+        {
+            appendLogLine ("Fallback Editor ready: " + fallbackEditorApp.getFileName());
+        }
+    }
+
+    void saveSettings()
+    {
+        juce::XmlElement xml ("ARABridgeHelperSettings");
+        xml.setAttribute ("fps", server != nullptr ? server->getFrameRateFps() : 25);
+        xml.setAttribute ("fallbackEditorPath", fallbackEditorApp.getFullPathName());
+        xml.setAttribute ("fallbackCleared", fallbackExplicitlyCleared);
+        xml.writeTo (arabridge::ipc::getHelperSettingsFile());
+    }
+
+    void chooseFallbackEditorApp()
+    {
+        appChooser = std::make_unique<juce::FileChooser> (
+            "Choose Fallback External Audio Editor (.app)",
+            juce::File ("/Applications"),
+            "*.app");
+
+        const auto flags = juce::FileBrowserComponent::openMode
+                           | juce::FileBrowserComponent::canSelectFiles
+                           | juce::FileBrowserComponent::canSelectDirectories;
+        appChooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+        {
+            const auto chosen = fc.getResult();
+            if (! chosen.exists())
+                return;
+
+            // Prevent routing back to ourselves in an infinite loop!
+            if (chosen.getFileName().containsIgnoreCase ("ARA Bridge Helper"))
+            {
+                appendLogLine ("Ignored ARA Bridge Helper as its own fallback editor.");
+                return;
+            }
+
+            fallbackEditorApp = chosen;
+            fallbackExplicitlyCleared = false;
+            saveSettings();
+            updateFallbackUI();
+            appendLogLine ("Set Fallback Editor -> " + fallbackEditorApp.getFileName());
+        });
+    }
+
+    void updateFallbackUI()
+    {
+        const bool hasFallback = fallbackEditorApp.exists();
+        fallbackValueLabel.setText (
+            hasFallback ? ("  " + fallbackEditorApp.getFileNameWithoutExtension())
+                        : "  (None — Shift+W always routes to ARA Bridge)",
+            juce::dontSendNotification);
+
+        const bool araOpen = arabridge::ipc::isAnyARABridgeEditorActive();
+        if (araOpen)
+        {
+            routeStatusLabel.setText ("Shift+W Route: ARA Bridge (plugin window is OPEN)", juce::dontSendNotification);
+            routeStatusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff3fb950));
+        }
+        else if (hasFallback)
+        {
+            routeStatusLabel.setText (
+                "Shift+W Route: " + fallbackEditorApp.getFileNameWithoutExtension() + " (no ARA Bridge window open)",
+                juce::dontSendNotification);
+            routeStatusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff58a6ff));
+        }
+        else
+        {
+            routeStatusLabel.setText ("Shift+W Route: ARA Bridge (no fallback app set)", juce::dontSendNotification);
+            routeStatusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff8b949e));
+        }
+    }
 
     void writeHeartbeat()
     {
@@ -266,12 +508,20 @@ private:
 
     juce::Label titleLabel;
     juce::Label infoLabel;
+    juce::Label fallbackTitleLabel;
+    juce::Label fallbackValueLabel;
+    juce::TextButton chooseFallbackBtn { "Choose App..." };
+    juce::TextButton clearFallbackBtn  { "Clear" };
+    juce::Label routeStatusLabel;
     juce::TextButton testPlayBtn { "Test MMC Play" };
     juce::TextButton testStopBtn { "Test MMC Stop" };
     juce::TextButton testLocBtn  { "Test Locate 0:00" };
     juce::ComboBox fpsSelector;
     juce::TextEditor logBox;
 
+    juce::File fallbackEditorApp;
+    bool fallbackExplicitlyCleared = false;
+    std::unique_ptr<juce::FileChooser> appChooser;
     std::unique_ptr<UdpMmcServer> server;
 };
 
