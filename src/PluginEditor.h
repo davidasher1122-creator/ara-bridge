@@ -2,6 +2,7 @@
 
 #include "PluginProcessor.h"
 #include "TransportBridge.h"
+#include "MacKeyForwarder.h"
 
 #include <JuceHeader.h>
 #include <memory>
@@ -77,6 +78,9 @@ private:
 
     // Async file chooser (must stay alive while open)
     std::unique_ptr<juce::FileChooser> fileChooser;
+
+    // Forwards Ctrl+Z / Ctrl+Shift+Z -> Cmd+Z / Cmd+Shift+Z into hosted ARA plugin view
+    std::unique_ptr<ScopedUndoKeyForwarder> undoKeyForwarder;
 
     static constexpr int kToolbarHeight = 52;
     static constexpr int kTrackBarHeight = 32;

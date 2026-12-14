@@ -3,3 +3,4 @@ tools/
 third_party/
 .DS_Store
 *.xcuserstate
+dist/

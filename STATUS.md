@@ -1,59 +1,26 @@
-# ARA Bridge — Project Status & Checkpoint
+# ARA Bridge — Project Status (`v0.4.0`)
 
-**Last updated:** 2026-12-11
-**Target:** Native Apple Silicon (`arm64`) ARA2 inside Logic Pro (tested on Logic Pro 13.0.1, macOS 27.0, **no Rosetta**)
-
----
-
-## Installed Binaries (Ready to Use)
-- **AUv2 Plugin:** `~/Library/Audio/Plug-Ins/Components/ARA Bridge.component` (`aufx` / `ARBg` / `ARBr`, `auval` PASS for 1-1, 1-2, 2-2)
-- **Helper App:** `/Applications/ARA Bridge Helper.app` (CoreMIDI virtual port `ARA Bridge Transport` + Logic `Shift+W` External Audio File Editor)
-- **CLI Smoke Test:** `build/ARASmokeTest_artefacts/Release/ARASmokeTest` (`4/4` PASS: Melodyne, RePitch VST, VocAlign 6 Pro VST, ACE Bridge ARA)
-
----
+All 4 roadmap stages are complete and verified natively on **Apple Silicon (`arm64`)** with **Logic Pro 13.0.1** (no Rosetta).
 
 ## Completed Milestones
 
-### Stage 1 — Core Native ARA2 Hosting (PROVEN)
-- Native `arm64` AUv2 wrapper hosting ARA2 VST3 plugins in-process inside `AUHostingServiceXPC`.
-- Patched JUCE 8.0.15 VST3 ARA discovery ([patches/juce-8.0.15-ara-vst3.patch](patches/juce-8.0.15-ara-vst3.patch)):
-  - Added single-factory fallback + `ARA::IPlugInEntryPoint` fallback on `IComponent` so **Synchro Arts RePitch** and **VocAlign 6 Pro** bind native ARA2 cleanly.
-  - Exposed `PlugInExtensionInstance::getRawInstance()` for `ARAEditorViewInterface::notifySelection()`.
-- Full ARA2 archive persistence (`storeObjectsToArchive` / `restoreObjectsFromArchive` + `documentArchiveID` + embedded captured WAV) — **Melodyne edits survive saving, closing, and reopening `.logicx` projects**.
-- Fixed Melodyne `IPlugView` crash on file load (close view -> mutate ARA context -> 60ms deferred rebuild out of `NSSavePanel` callback).
-- Fixed "Disk Too Slow" reopen stall (no `audioProcessLock` held during VST3 instantiation / disk I/O) and eliminated real-time audio-thread buffer allocations (`channelAdaptBuffer` pre-allocated in `prepareToPlay`).
-
-### Stage 2 — True ARA Feel Inside Native Logic Pro (WORKING WELL)
-- **One-click toolbar buttons** (`Melodyne` | `RePitch` | `VocAlign 6` | `ACE ARA`) replacing the ViewBridge-flaky dropdown.
-- **One-keystroke `Shift + W` instant loading** via `/Applications/ARA Bridge Helper.app` (Logic External Audio File Editor -> inbox -> instant load).
-- **Real Logic Pro Playhead, Spacebar & Loop control** via CoreMIDI **MIDI Machine Control (MMC)** (`ARA Bridge Transport`, locked to `25 fps` Logic default with FPS selector in Helper — zero frame-rate popups!).
-- **Idle `ProcessContext` pump (~20Hz while Logic is stopped)** so Melodyne immediately renders clicked playhead cursor and highlighted loop bar before pressing Play.
-- **`@ Playhead` alignment button** + automatic Logic `01:00:00:00` BWF offset adjustment.
-
----
-
-## Next Up When We Resume
-
-1. **Catch the Occasional Freeze-Up (1 remaining stability item):**
-   - Next time a freeze happens in Melodyne or RePitch, leave the frozen plugin window open for a few seconds and run a live `sample` on `AUHostingServiceXPC` to see the exact blocked thread/frame and fix it permanently.
-   - Verify **RePitch** tuning stability & archive save/restore across `.logicx` reopen.
-2. **Stage 3 — Multi-Track ARA (`VocAlign 6 Pro` Guide + Dub & Melodyne Multi-Track):**
-   - Put `ARA Bridge` on **two Logic tracks** and check whether the `PID` in the top-right status bar matches.
-   - If same `AUHostingService` process: build a process-wide shared `ARADocumentController` manager so multiple tracks share one ARA document (unlocking **VocAlign 6 Pro Guide + Dub** and **Melodyne multi-track view** natively in Logic!).
-   - If separate processes: design lightweight IPC audio/region sharing between instances.
-3. **Stage 4 — Community Release Polish:**
-   - **External Editor Pass-Through / Router (iZotope RX compatibility!):** Logic Pro only allows one External Sample Editor slot, and many engineers already use it for **iZotope RX**. Add a "Fallback External Editor" setting in `ARA Bridge Helper` (e.g., iZotope RX): when an `ARA Bridge` plugin window is open, `Shift + W` loads straight into ARA Bridge; when no `ARA Bridge` window is open (or when holding a modifier key), `ARA Bridge Helper` automatically forwards the file straight to **iZotope RX**!
-   - Auto-scan / "Add VST3..." picker for any ARA2 VST3 on a user's Mac.
-   - Auto-correlation sample-accurate timeline alignment on `Shift + W` loads.
-   - Packaging, installer/DMG, README setup guide, and Apple Developer signing/notarization notes.
-
----
-
-## Quick Rebuild Command
-```bash
-cd /Users/davidasher/.gemini/antigravity/scratch/ara-bridge
-./tools/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake --build build \
-  --target ARABridge_AU ARABridgeHelper ARASmokeTest -j $(sysctl -n hw.ncpu)
-codesign --force --deep --sign - "/Applications/ARA Bridge Helper.app"
-killall -9 AudioComponentRegistrar 2>/dev/null || true
-```
+- **Stage 1 — Native Apple Silicon AUv2 → ARA2 VST3 Host:**
+  - `ARA Bridge.component` (`aufx` / `ARBg` / `ARBr`), validated via `auval -v aufx ARBg ARBr` (`AU VALIDATION SUCCEEDED`).
+  - Full ARA2 document controller, playback renderer, editor renderer, and editor view hosting in-process inside `AUHostingServiceXPC`.
+  - Zero-`dlopen` filesystem plugin discovery (prevents Synchro Arts ObjC collisions on scan).
+- **Stage 2 — Instant `Shift + W` Loading & Logic MMC Transport Sync:**
+  - `/Applications/ARA Bridge Helper.app` handles Logic's External Sample Editor (`Shift + W`) and auto-hides so Logic stays frontmost.
+  - Virtual CoreMIDI port (`ARA Bridge Transport`) + localhost UDP IPC (`127.0.0.1:47391`) forwards Spacebar Play/Stop and timeline ruler clicks to Logic Pro via MMC (25/24/29.97/30 fps, Logic `01:00:00:00` SMPTE origin).
+- **Stage 3 — Multi-Track Shared ARA & Full `.logicx` Persistence:**
+  - `SharedARADocument` registry shares one `ARAHostDocumentController` across linked ARA Bridge tracks (`T1`, `T2`, …) with an `ARA Select` bar (`ARAEditorView::notifySelection()`).
+  - Verified live in Logic Pro across **Melodyne**, **VocAlign 6 Pro (Guide + Dub)**, and **RePitch**:
+    - Explicit `ARAStoreObjectsFilter` / `ARARestoreObjectsFilter` + 150ms coalesced multi-track restore for VocAlign 6 Pro.
+    - 2-pass `restoreObjectsFromArchive()` (`documentData=true`, then `documentData=false + src/mod IDs`) + pre-UI save safety net + pre-UI restore refresh for RePitch.
+    - Low-priority `BackgroundKeepAliveThread` (paused pre-UI) eliminates RePitch's ~225 ms post-edit sync stall on asleep Logic tracks (`I` OFF).
+    - 250 ms audio-sleep watchdog prevents stuck `hostCurrentlyPlaying` transport lockouts.
+- **Stage 4 — Community Release Polish (`v0.4.0`):**
+  - **4.1 Smart `Shift + W` Pass-Through Router:** Routes `Shift + W` to ARA Bridge when any ARA Bridge window is open, or automatically forwards to a user-chosen Fallback Editor (auto-detects **iZotope RX Audio Editor**).
+  - **4.2 Universal ARA2 VST3 Support:** 1-level vendor subfolder scanning + `+ VST3` picker saved to `custom_plugins.xml`.
+  - **4.3 Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` pad) while preserving exact timeline offset and saving exact `trimStartSample`/`trimLengthSamples` for bit-exact `.logicx` reloads.
+  - **4.4 Scoped Undo/Redo Key Forwarding (`Ctrl + Z` / `Ctrl + Shift + Z`):** Synthesizes `Cmd + Z` / `Cmd + Shift + Z` straight into the hosted ARA plugin `NSView` without triggering Logic's menu bar undo.
+  - **4.5 Release Packaging & Docs:** Cleaned debug logs, community `README.md`, and `scripts/package_dmg.sh` one-click installer DMG builder.

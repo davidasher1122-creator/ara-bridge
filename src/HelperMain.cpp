@@ -559,7 +559,7 @@ class ARABridgeHelperApplication final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override       { return "ARA Bridge Helper"; }
-    const juce::String getApplicationVersion() override    { return "0.2.0"; }
+    const juce::String getApplicationVersion() override    { return "0.4.0"; }
     bool moreThanOneInstanceAllowed() override             { return false; }
 
     void initialise (const juce::String& commandLine) override

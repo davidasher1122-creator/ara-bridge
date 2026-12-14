@@ -209,12 +209,14 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     updateToolbarState();
 
     setSize (1180, 760);
+    undoKeyForwarder = std::make_unique<ScopedUndoKeyForwarder> (*this);
     startTimerHz (5);
 }
 
 ARABridgeEditor::~ARABridgeEditor()
 {
     stopTimer();
+    undoKeyForwarder.reset();
     uint64_t expected = editorInstanceId;
     gActiveShiftWEditorId.compare_exchange_strong (expected, 0);
     if (gOpenEditorCount.fetch_sub (1) <= 1)

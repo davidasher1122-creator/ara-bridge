@@ -1928,10 +1928,7 @@ std::unique_ptr<juce::AudioProcessorEditor> ARAHostEngine::createHostedEditor()
             fMod.audioModificationIDsCount = 1;
             fMod.audioModificationArchiveIDs = mArr;
             const bool okMod = dc.restoreObjectsFromArchive (readerRef, &fMod);
-
-            ipc::appendLog ("[Restore] RePitch pre-UI refresh: size=" + juce::String (preservedRestoredArchive.getSize())
-                            + " okDoc=" + juce::String (okDoc ? 1 : 0)
-                            + " okMod=" + juce::String (okMod ? 1 : 0));
+            juce::ignoreUnused (okDoc, okMod);
         }
     }
 
@@ -1941,9 +1938,7 @@ std::unique_ptr<juce::AudioProcessorEditor> ARAHostEngine::createHostedEditor()
 void ARAHostEngine::notifyHostedEditorAttached()
 {
     const std::lock_guard<std::mutex> lock (configMutex);
-    const bool firstAttach = ! editorOpenedSinceRestore.exchange (true);
-    if (firstAttach && loadedDescription.name.containsIgnoreCase ("RePitch"))
-        ipc::appendLog ("[Restore] RePitch editorAttached (preserved=" + juce::String (preservedRestoredArchive.getSize()) + ")");
+    editorOpenedSinceRestore.store (true);
     notifyEditorViewSelectionLocked();
 }
 
@@ -2040,13 +2035,13 @@ void ARAHostEngine::pumpPendingTransportCommands()
         const auto misses = diagTryLockMissCount.exchange (0);
         const auto blks = diagBlockCount.exchange (0);
         const auto blkSz = diagLastBlockSize.load();
-        if (over2 > 0 || misses > 0)
+        if (maxUs > 10000 || misses > 0)
         {
             const std::lock_guard<std::mutex> lock (configMutex);
             ipc::appendLog ("[Perf] " + loadedDescription.name
                             + ": blks=" + juce::String (blks)
                             + " max=" + juce::String (static_cast<double> (maxUs) / 1000.0, 2) + "ms"
-                            + " (>2ms=" + juce::String (over2)
+                            + " (>10ms=" + juce::String (over2)
                             + " lockMiss=" + juce::String (misses)
                             + " blkSz=" + juce::String (blkSz) + ")");
         }
@@ -2200,11 +2195,6 @@ bool ARAHostEngine::rebuildContextLocked (std::shared_ptr<AudioClipData> clip,
                         const bool okMod = dc.restoreObjectsFromArchive (readerRef, &fMod);
 
                         restoreOk = okDoc && okMod;
-                        ipc::appendLog ("[Restore] RePitch 2-pass: size=" + juce::String (araArchiveToRestore->getSize())
-                                        + " okDoc=" + juce::String (okDoc ? 1 : 0)
-                                        + " okMod=" + juce::String (okMod ? 1 : 0)
-                                        + " src=" + currentClip->audioSourcePersistentID.substring (0, 12)
-                                        + " mod=" + currentClip->audioModificationPersistentID.substring (0, 12));
                     }
                     else
                     {
@@ -2759,11 +2749,6 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
             stored = dc.storeDocumentToArchive (writerRef);
         }
 
-        if (loadedDescription.name.containsIgnoreCase ("RePitch"))
-            ipc::appendLog ("[Save] RePitch archive=" + juce::String (archiveData.getSize())
-                            + " preserved=" + juce::String (preservedRestoredArchive.getSize())
-                            + " edOpen=" + juce::String (editorOpenedSinceRestore.load() ? 1 : 0));
-
         // Safety net for RePitch: RePitch defers hydrating its restored AudioModification until
         // its editor view attaches ("Ara mode has been set"). If Logic saves BEFORE the user ever
         // opens the RePitch window, preserve the restored archive rather than overwriting with a 21 KB stub!
@@ -2881,13 +2866,6 @@ bool ARAHostEngine::restoreStateFromXml (const juce::XmlElement& parentXml,
         archiveDocID = araEl->getStringAttribute ("documentArchiveID");
         araArchive.fromBase64Encoding (araEl->getAllSubText());
     }
-
-    if (loadedDescription.name.containsIgnoreCase ("RePitch"))
-        ipc::appendLog ("[Restore] RePitch XML: clip=" + juce::String (restoredClip != nullptr ? restoredClip->name : "(null)")
-                        + " araBytes=" + juce::String (araArchive.getSize())
-                        + " sr=" + juce::String (sampleRate, 0)
-                        + " blk=" + juce::String (blockSize)
-                        + " ch=" + juce::String (numInputChannels) + "/" + juce::String (numOutputChannels));
 
     if (restoredClip != nullptr)
     {

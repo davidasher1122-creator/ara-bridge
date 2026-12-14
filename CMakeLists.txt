@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ARABridge VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+project(ARABridge VERSION 0.4.0 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,8 @@ juce_generate_juce_header(ARABridge)
 
 target_sources(ARABridge PRIVATE
     src/TransportBridge.h
+    src/MacKeyForwarder.h
+    src/MacKeyForwarder.mm
     src/ARAHostEngine.h
     src/ARAHostEngine.cpp
     src/PluginProcessor.h

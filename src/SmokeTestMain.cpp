@@ -98,7 +98,7 @@ int main (int argc, char* argv[])
                 }
             }
         }
-        std::cout << "  Render check @clipStart+" << (probeOffset / 44100.0) << "s: outPeak=" << pk1
+        std::cout << "  Render check @clipStart+" << (static_cast<double> (probeOffset) / 44100.0) << "s: outPeak=" << pk1
                   << " rawPeak=" << rawPk << " maxDiffVsRaw=" << maxDiff << std::endl;
         std::system ("ls -la ~/Music/RePitchVst3/AraAudioCache/\"$(ls -t ~/Music/RePitchVst3/AraAudioCache/ | head -n 1)\" 2>/dev/null");
         win.reset();
