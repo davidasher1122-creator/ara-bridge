@@ -320,9 +320,16 @@ void ARABridgeProcessor::unloadARAPlugin()
         onStateChanged();
 }
 
+bool ARABridgeProcessor::addAndLoadCustomARABundle (const juce::File& vst3Bundle, juce::String& errorOut)
+{
+    ARAHostEngine::addCustomARABundle (vst3Bundle);
+    rescanPlugins();
+    return loadARABundle (vst3Bundle, errorOut);
+}
+
 bool ARABridgeProcessor::loadAudioFile (const juce::File& file, juce::String& errorOut)
 {
-    auto clip = ARAHostEngine::loadAudioFile (file, 0.0, errorOut);
+    auto clip = ARAHostEngine::loadAudioFile (file, 0.0, errorOut, trimSilenceOnLoad.load());
     if (clip == nullptr)
         return false;
 
@@ -456,6 +463,7 @@ void ARABridgeProcessor::getStateInformation (juce::MemoryBlock& destData)
     juce::XmlElement root ("ARABridgeState");
     root.setAttribute ("version", 1);
     root.setAttribute ("monitorDry", monitorDry.load());
+    root.setAttribute ("trimSilence", trimSilenceOnLoad.load());
     engine.saveStateToXml (root);
     copyXmlToBinary (root, destData);
 }
@@ -467,6 +475,7 @@ void ARABridgeProcessor::restoreStateOnMessageThread (juce::MemoryBlock data)
         if (xml->hasTagName ("ARABridgeState"))
         {
             monitorDry.store (xml->getBoolAttribute ("monitorDry", false));
+            trimSilenceOnLoad.store (xml->getBoolAttribute ("trimSilence", false));
 
             if (onBeforeHostedMutation)
                 onBeforeHostedMutation();

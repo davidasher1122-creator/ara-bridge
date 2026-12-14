@@ -52,6 +52,7 @@ public:
     void rescanPlugins();
 
     bool loadARABundle (const juce::File& vst3Bundle, juce::String& errorOut);
+    bool addAndLoadCustomARABundle (const juce::File& vst3Bundle, juce::String& errorOut);
     bool loadARAPlugin (const juce::PluginDescription& desc, juce::String& errorOut);
     bool setSharedDocumentMode (bool enabled, juce::String& errorOut);
     void unloadARAPlugin();
@@ -69,6 +70,10 @@ public:
     // Bypass ARA output to hear dry Logic track audio
     void setMonitorDry (bool shouldMonitorDry) noexcept { monitorDry.store (shouldMonitorDry); }
     bool isMonitoringDry() const noexcept { return monitorDry.load(); }
+
+    // Optional smart silence trim (0.5s safety pad) on file load for faster RePitch/VocAlign analysis
+    void setTrimSilenceOnLoad (bool shouldTrim) noexcept { trimSilenceOnLoad.store (shouldTrim); }
+    bool isTrimSilenceOnLoad() const noexcept { return trimSilenceOnLoad.load(); }
 
     // Accessors for Editor
     ARAHostEngine& getEngine() noexcept { return engine; }
@@ -98,6 +103,7 @@ private:
     std::atomic<int> lastTimeSigDen { 4 };
     std::atomic<double> lastPlayheadSeconds { 0.0 };
     std::atomic<bool> monitorDry { false };
+    std::atomic<bool> trimSilenceOnLoad { false };
 
     // Pre-allocated capture buffer (zero allocation on audio thread!)
     juce::SpinLock captureLock;

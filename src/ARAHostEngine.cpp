@@ -1126,6 +1126,7 @@ ARAHostEngine::~ARAHostEngine()
 juce::Array<ARABundleCandidate> ARAHostEngine::discoverKnownARABundles()
 {
     juce::Array<ARABundleCandidate> results;
+    std::set<juce::String> seenPaths;
 
     const juce::StringArray searchDirs {
         "/Library/Audio/Plug-Ins/VST3",
@@ -1137,23 +1138,24 @@ juce::Array<ARABundleCandidate> ARAHostEngine::discoverKnownARABundles()
     const juce::StringArray knownKeywords {
         "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
         "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
-        " ara", "_ara", "-ara"
+        "vocaloid", "voiceai", " ara", "_ara", "-ara"
     };
 
-    for (const auto& dirPath : searchDirs)
+    auto tryAddBundle = [&] (const juce::File& bundle, bool requireKeyword)
     {
-        juce::File dir (dirPath);
-        if (! dir.isDirectory())
-            continue;
+        if (! bundle.exists() || ! bundle.hasFileExtension (".vst3"))
+            return;
 
-        for (const auto& entry : juce::RangedDirectoryIterator (dir, false, "*.vst3", juce::File::findDirectories))
+        const auto canonPath = bundle.getFullPathName();
+        if (seenPaths.count (canonPath) > 0)
+            return;
+
+        if (requireKeyword)
         {
-            const auto bundle = entry.getFile();
             const auto lowerName = bundle.getFileName().toLowerCase();
-
             // Skip known non-ARA editions purely by filename (never dlopen them!)
             if (lowerName.contains ("access"))
-                continue;
+                return;
 
             bool matches = false;
             for (const auto& kw : knownKeywords)
@@ -1164,18 +1166,84 @@ juce::Array<ARABundleCandidate> ARAHostEngine::discoverKnownARABundles()
                     break;
                 }
             }
+            if (! matches)
+                return;
+        }
 
-            if (matches)
+        seenPaths.insert (canonPath);
+        ARABundleCandidate c;
+        c.bundleFile = bundle;
+        c.displayName = bundle.getFileNameWithoutExtension();
+        results.add (c);
+    };
+
+    for (const auto& dirPath : searchDirs)
+    {
+        juce::File dir (dirPath);
+        if (! dir.isDirectory())
+            continue;
+
+        for (const auto& entry : juce::RangedDirectoryIterator (dir, false, "*", juce::File::findDirectories))
+        {
+            const auto child = entry.getFile();
+            if (child.hasFileExtension (".vst3"))
             {
-                ARABundleCandidate c;
-                c.bundleFile = bundle;
-                c.displayName = bundle.getFileNameWithoutExtension();
-                results.add (c);
+                tryAddBundle (child, true);
+            }
+            else
+            {
+                // Also scan 1 level of vendor subfolders (e.g. VST3/Steinberg/SpectraLayers.vst3)
+                for (const auto& sub : juce::RangedDirectoryIterator (child, false, "*.vst3", juce::File::findDirectories))
+                    tryAddBundle (sub.getFile(), true);
+            }
+        }
+    }
+
+    // Append any user-added custom ARA2 VST3 bundles (still zero-dlopen until clicked!)
+    const auto customFile = ipc::getCustomPluginsFile();
+    if (customFile.existsAsFile())
+    {
+        if (auto xml = juce::XmlDocument::parse (customFile))
+        {
+            if (xml->hasTagName ("ARABridgeCustomPlugins"))
+            {
+                for (auto* child : xml->getChildWithTagNameIterator ("Plugin"))
+                {
+                    const auto path = child->getStringAttribute ("path");
+                    if (path.isNotEmpty())
+                        tryAddBundle (juce::File (path), false);
+                }
             }
         }
     }
 
     return results;
+}
+
+void ARAHostEngine::addCustomARABundle (const juce::File& vst3Bundle)
+{
+    if (! vst3Bundle.exists() || ! vst3Bundle.hasFileExtension (".vst3"))
+        return;
+
+    const auto targetPath = vst3Bundle.getFullPathName();
+    const auto customFile = ipc::getCustomPluginsFile();
+
+    std::unique_ptr<juce::XmlElement> xml;
+    if (customFile.existsAsFile())
+        xml = juce::XmlDocument::parse (customFile);
+
+    if (xml == nullptr || ! xml->hasTagName ("ARABridgeCustomPlugins"))
+        xml = std::make_unique<juce::XmlElement> ("ARABridgeCustomPlugins");
+
+    for (auto* child : xml->getChildWithTagNameIterator ("Plugin"))
+    {
+        if (child->getStringAttribute ("path") == targetPath)
+            return;
+    }
+
+    auto* entry = xml->createNewChildElement ("Plugin");
+    entry->setAttribute ("path", targetPath);
+    xml->writeTo (customFile);
 }
 
 juce::Array<juce::PluginDescription> ARAHostEngine::scanVST3Bundle (const juce::File& vst3Bundle)
@@ -1241,7 +1309,10 @@ bool ARAHostEngine::loadPluginFromBundle (const juce::File& vst3Bundle,
 
 std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& file,
                                                              double startInPlaybackTime,
-                                                             juce::String& errorOut)
+                                                             juce::String& errorOut,
+                                                             bool trimSilence,
+                                                             int64_t exactTrimStart,
+                                                             int64_t exactTrimLength)
 {
     if (! file.existsAsFile())
     {
@@ -1267,23 +1338,40 @@ std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& f
 
     // Cap at 30 minutes at 96kHz to prevent accidental runaway allocations
     const int64_t maxSamples = 96000LL * 60LL * 30LL;
-    const int numSamples = static_cast<int> (std::min<int64_t> (reader->lengthInSamples, maxSamples));
+    const int64_t totalFileSamples = std::min<int64_t> (reader->lengthInSamples, maxSamples);
     const int numChannels = static_cast<int> (reader->numChannels);
 
     auto clip = std::make_shared<AudioClipData>();
-    clip->buffer.setSize (numChannels, numSamples);
-    if (! reader->read (&clip->buffer, 0, numSamples, 0, true, true))
-    {
-        errorOut = "Failed reading samples from: " + file.getFileName();
-        return nullptr;
-    }
-
     clip->sampleRate = reader->sampleRate;
     clip->startInPlaybackTime = startInPlaybackTime;
     clip->name = file.getFileNameWithoutExtension();
     clip->sourceFilePath = file.getFullPathName();
     clip->audioSourcePersistentID = makeUniquePersistentID ("src");
     clip->audioModificationPersistentID = makeUniquePersistentID ("mod");
+
+    // Exact saved trim range (from .logicx restore) -> read that exact slice directly!
+    if (exactTrimStart >= 0 && exactTrimLength > 0
+        && exactTrimStart < totalFileSamples)
+    {
+        const int64_t clampedLen = std::min<int64_t> (exactTrimLength, totalFileSamples - exactTrimStart);
+        clip->buffer.setSize (numChannels, static_cast<int> (clampedLen));
+        if (! reader->read (&clip->buffer, 0, static_cast<int> (clampedLen), exactTrimStart, true, true))
+        {
+            errorOut = "Failed reading trimmed samples from: " + file.getFileName();
+            return nullptr;
+        }
+        clip->trimStartSample = exactTrimStart;
+        clip->trimLengthSamples = clampedLen;
+        return clip;
+    }
+
+    const int numSamples = static_cast<int> (totalFileSamples);
+    clip->buffer.setSize (numChannels, numSamples);
+    if (! reader->read (&clip->buffer, 0, numSamples, 0, true, true))
+    {
+        errorOut = "Failed reading samples from: " + file.getFileName();
+        return nullptr;
+    }
 
     // Check if BWF TimeReference metadata is present (Logic writes this on recorded WAV/CAF files)
     if (startInPlaybackTime == 0.0 && reader->metadataValues.containsKey ("timeReference"))
@@ -1297,6 +1385,75 @@ std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& f
                 seconds -= 3600.0;
             if (seconds >= 0.0 && seconds < 3600.0)
                 clip->startInPlaybackTime = seconds;
+        }
+    }
+
+    // Optional smart silence trim (0.5s safety pad) while preserving exact DAW timeline alignment!
+    if (trimSilence && clip->sampleRate > 0.0 && numSamples > static_cast<int> (clip->sampleRate * 3.0))
+    {
+        constexpr float kSilenceThreshold = 1.0e-4f; // -80 dBFS
+        int firstNonSilent = -1;
+        int lastNonSilent = -1;
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            bool active = false;
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                if (std::abs (clip->buffer.getSample (ch, i)) > kSilenceThreshold)
+                {
+                    active = true;
+                    break;
+                }
+            }
+            if (active)
+            {
+                firstNonSilent = i;
+                break;
+            }
+        }
+
+        if (firstNonSilent >= 0)
+        {
+            for (int i = numSamples - 1; i >= firstNonSilent; --i)
+            {
+                bool active = false;
+                for (int ch = 0; ch < numChannels; ++ch)
+                {
+                    if (std::abs (clip->buffer.getSample (ch, i)) > kSilenceThreshold)
+                    {
+                        active = true;
+                        break;
+                    }
+                }
+                if (active)
+                {
+                    lastNonSilent = i;
+                    break;
+                }
+            }
+        }
+
+        if (firstNonSilent >= 0 && lastNonSilent >= firstNonSilent)
+        {
+            const int padSamples = static_cast<int> (std::llround (clip->sampleRate * 0.5));
+            const int sliceStart = std::max (0, firstNonSilent - padSamples);
+            const int sliceEnd = std::min (numSamples, lastNonSilent + 1 + padSamples);
+            const int sliceLen = sliceEnd - sliceStart;
+            const int savedSamples = numSamples - sliceLen;
+
+            // Only trim if it actually removes at least 2.0 seconds of dead silence
+            if (sliceLen > 0 && savedSamples >= static_cast<int> (clip->sampleRate * 2.0))
+            {
+                juce::AudioBuffer<float> trimmed (numChannels, sliceLen);
+                for (int ch = 0; ch < numChannels; ++ch)
+                    trimmed.copyFrom (ch, 0, clip->buffer, ch, sliceStart, sliceLen);
+
+                clip->buffer = std::move (trimmed);
+                clip->startInPlaybackTime += static_cast<double> (sliceStart) / clip->sampleRate;
+                clip->trimStartSample = sliceStart;
+                clip->trimLengthSamples = sliceLen;
+            }
         }
     }
 
@@ -2528,6 +2685,11 @@ void ARAHostEngine::saveStateToXml (juce::XmlElement& parentXml)
         clipEl->setAttribute ("startInPlaybackTime", currentClip->startInPlaybackTime);
         clipEl->setAttribute ("sourcePersistentID", currentClip->audioSourcePersistentID);
         clipEl->setAttribute ("modPersistentID", currentClip->audioModificationPersistentID);
+        if (currentClip->trimLengthSamples > 0)
+        {
+            clipEl->setAttribute ("trimStartSample", juce::String (currentClip->trimStartSample));
+            clipEl->setAttribute ("trimLengthSamples", juce::String (currentClip->trimLengthSamples));
+        }
 
         // If audio was captured directly from Logic (no file on disk), embed it as 24-bit WAV
         if (currentClip->sourceFilePath.isEmpty())
@@ -2671,10 +2833,16 @@ bool ARAHostEngine::restoreStateFromXml (const juce::XmlElement& parentXml,
         const auto clipName = clipEl->getStringAttribute ("name");
         const auto srcID = clipEl->getStringAttribute ("sourcePersistentID");
         const auto modID = clipEl->getStringAttribute ("modPersistentID");
+        const int64_t trimStart = clipEl->hasAttribute ("trimStartSample")
+                                      ? clipEl->getStringAttribute ("trimStartSample").getLargeIntValue()
+                                      : -1;
+        const int64_t trimLen = clipEl->hasAttribute ("trimLengthSamples")
+                                    ? clipEl->getStringAttribute ("trimLengthSamples").getLargeIntValue()
+                                    : -1;
 
         if (filePath.isNotEmpty() && juce::File (filePath).existsAsFile())
         {
-            restoredClip = loadAudioFile (juce::File (filePath), startTime, errorMessage);
+            restoredClip = loadAudioFile (juce::File (filePath), startTime, errorMessage, false, trimStart, trimLen);
         }
         else if (auto* embeddedEl = clipEl->getChildByName ("EmbeddedWav"))
         {

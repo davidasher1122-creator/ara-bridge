@@ -36,6 +36,8 @@ struct AudioClipData
     juce::String sourceFilePath;      // empty if captured directly from Logic
     juce::String audioSourcePersistentID;
     juce::String audioModificationPersistentID;
+    int64_t trimStartSample = 0;      // non-zero if leading silence was trimmed on load
+    int64_t trimLengthSamples = 0;    // non-zero if trimmed; ensures exact bit-for-bit .logicx reload!
 
     bool isValid() const noexcept
     {
@@ -112,6 +114,7 @@ public:
     // Plugin Discovery
     // Zero-dlopen filesystem discovery (prevents ObjC class collisions between RePitch & VocAlign6Pro!)
     static juce::Array<ARABundleCandidate> discoverKnownARABundles();
+    static void addCustomARABundle (const juce::File& vst3Bundle);
     static juce::Array<juce::PluginDescription> scanKnownARAPlugins();
     static juce::Array<juce::PluginDescription> scanVST3Bundle (const juce::File& vst3Bundle);
 
@@ -119,7 +122,10 @@ public:
     // Audio File Loading (supports WAV, AIFF, CAF, FLAC, M4A via macOS CoreAudio)
     static std::shared_ptr<AudioClipData> loadAudioFile (const juce::File& file,
                                                          double startInPlaybackTime = 0.0,
-                                                         juce::String& errorOut = getDummyErrorString());
+                                                         juce::String& errorOut = getDummyErrorString(),
+                                                         bool trimSilence = false,
+                                                         int64_t exactTrimStart = -1,
+                                                         int64_t exactTrimLength = -1);
 
     //==========================================================================
     // Hosted Plugin Management (call from Message Thread)

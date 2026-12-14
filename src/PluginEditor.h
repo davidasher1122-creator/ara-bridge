@@ -37,6 +37,7 @@ private:
     void rebuildHostedEditorNow();
     void updateToolbarState();
     void openAudioFileChooser();
+    void openVST3FileChooser();
     void pollShiftWInbox();
     void launchHelperApp();
 
@@ -44,12 +45,14 @@ private:
 
     // Direct one-click ARA plugin buttons (zero ViewBridge PopupMenu issues!)
     juce::OwnedArray<juce::TextButton> pluginButtons;
+    juce::TextButton browseVST3Button { "+ VST3" };
 
     // Action buttons
     juce::TextButton playPreviewButton { "Play" };
     juce::TextButton loadFileButton { "Load..." };
     juce::TextButton alignPlayheadButton { "@ Playhead" };
     juce::TextButton captureButton { "Capture" };
+    juce::ToggleButton trimSilenceButton { "Trim" };
     juce::ToggleButton dryMonitorButton { "Dry" };
     juce::ToggleButton mmcSyncButton { "MMC" };
     juce::TextButton sharedLinkButton { "Link" };

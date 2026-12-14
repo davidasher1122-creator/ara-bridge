@@ -93,7 +93,23 @@ ARABridgeEditor::ARABridgeEditor (ARABridgeProcessor& p)
     };
     addAndMakeVisible (captureButton);
 
+    // Add custom ARA2 VST3 plugin picker button (zero-dlopen until selected!)
+    browseVST3Button.setTooltip ("Add & load any ARA2-compatible .vst3 plugin (SpectraLayers, Synthesizer V, Auto-Tune, etc.)");
+    browseVST3Button.onClick = [this] { openVST3FileChooser(); };
+    addAndMakeVisible (browseVST3Button);
+
+    // Optional silence trim toggle (0.5s safety pad, preserves exact DAW timeline sync!)
+    trimSilenceButton.setTooltip ("Trim leading/trailing silence (0.5s pad) on file load for faster RePitch/VocAlign analysis while keeping exact beat alignment");
+    trimSilenceButton.setToggleState (bridgeProcessor.isTrimSilenceOnLoad(), juce::dontSendNotification);
+    trimSilenceButton.onClick = [this]
+    {
+        bridgeProcessor.setTrimSilenceOnLoad (trimSilenceButton.getToggleState());
+        updateToolbarState();
+    };
+    addAndMakeVisible (trimSilenceButton);
+
     // Dry monitor bypass toggle
+    trimSilenceButton.setToggleState (bridgeProcessor.isTrimSilenceOnLoad(), juce::dontSendNotification);
     dryMonitorButton.setToggleState (bridgeProcessor.isMonitoringDry(), juce::dontSendNotification);
     dryMonitorButton.onClick = [this]
     {
@@ -446,6 +462,42 @@ void ARABridgeEditor::openAudioFileChooser()
     });
 }
 
+void ARABridgeEditor::openVST3FileChooser()
+{
+    fileChooser = std::make_unique<juce::FileChooser> (
+        "Select ARA2 VST3 Plugin (.vst3)",
+        juce::File ("/Library/Audio/Plug-Ins/VST3"),
+        "*.vst3");
+
+    const auto flags = juce::FileBrowserComponent::openMode
+                       | juce::FileBrowserComponent::canSelectFiles
+                       | juce::FileBrowserComponent::canSelectDirectories;
+    fileChooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+    {
+        const auto bundle = fc.getResult();
+        if (! bundle.exists() || ! bundle.hasFileExtension (".vst3"))
+            return;
+
+        juce::Component::SafePointer<ARABridgeEditor> safeThis (this);
+        juce::MessageManager::callAsync ([safeThis, bundle]
+        {
+            if (safeThis == nullptr)
+                return;
+
+            juce::String err;
+            if (! safeThis->bridgeProcessor.addAndLoadCustomARABundle (bundle, err))
+                safeThis->lastErrorText = err;
+            else
+                safeThis->lastErrorText.clear();
+
+            safeThis->buildPluginButtons();
+            safeThis->resized();
+            safeThis->updateToolbarState();
+            safeThis->repaint();
+        });
+    });
+}
+
 void ARABridgeEditor::pollShiftWInbox()
 {
     if (! isShowing())
@@ -549,6 +601,7 @@ void ARABridgeEditor::updateToolbarState()
         captureButton.removeColour (juce::TextButton::buttonColourId);
     }
 
+    trimSilenceButton.setToggleState (bridgeProcessor.isTrimSilenceOnLoad(), juce::dontSendNotification);
     dryMonitorButton.setToggleState (bridgeProcessor.isMonitoringDry(), juce::dontSendNotification);
 
     const auto& engine = bridgeProcessor.getEngine();
@@ -654,8 +707,8 @@ void ARABridgeEditor::paint (juce::Graphics& g)
         }
         else
         {
-            msg = "ARA Bridge (Stage 3 — Multi-Track Shared ARA)\n\n"
-                  "1. Click Melodyne, RePitch, or VocAlign 6 above.\n"
+            msg = "ARA Bridge (Native Apple Silicon ARA2 for Logic Pro)\n\n"
+                  "1. Click Melodyne, RePitch, VocAlign 6, or '+ VST3' above.\n"
                   "2. Select a vocal region in Logic & press Shift+W to load it instantly.\n"
                   "3. Multi-track (VocAlign Guide+Dub / Melodyne stacks): put ARA Bridge on multiple tracks with 'Link' ON — they automatically share one ARA document!";
         }
@@ -669,40 +722,45 @@ void ARABridgeEditor::resized()
     auto area = getLocalBounds();
     auto toolbar = area.removeFromTop (kToolbarHeight).reduced (8, 9);
 
+    const int pluginBtnW = (pluginButtons.size() > 4) ? 72 : 80;
     for (auto* btn : pluginButtons)
     {
-        btn->setBounds (toolbar.removeFromLeft (86));
-        toolbar.removeFromLeft (4);
+        btn->setBounds (toolbar.removeFromLeft (pluginBtnW));
+        toolbar.removeFromLeft (3);
     }
 
+    browseVST3Button.setBounds (toolbar.removeFromLeft (54));
     toolbar.removeFromLeft (6);
 
-    loadFileButton.setBounds (toolbar.removeFromLeft (68));
-    toolbar.removeFromLeft (4);
+    loadFileButton.setBounds (toolbar.removeFromLeft (62));
+    toolbar.removeFromLeft (3);
 
-    alignPlayheadButton.setBounds (toolbar.removeFromLeft (84));
-    toolbar.removeFromLeft (4);
+    alignPlayheadButton.setBounds (toolbar.removeFromLeft (78));
+    toolbar.removeFromLeft (3);
 
-    playPreviewButton.setBounds (toolbar.removeFromLeft (50));
-    toolbar.removeFromLeft (4);
+    playPreviewButton.setBounds (toolbar.removeFromLeft (46));
+    toolbar.removeFromLeft (3);
 
-    captureButton.setBounds (toolbar.removeFromLeft (72));
-    toolbar.removeFromLeft (4);
+    captureButton.setBounds (toolbar.removeFromLeft (64));
+    toolbar.removeFromLeft (3);
 
-    dryMonitorButton.setBounds (toolbar.removeFromLeft (48));
+    trimSilenceButton.setBounds (toolbar.removeFromLeft (50));
     toolbar.removeFromLeft (2);
 
-    mmcSyncButton.setBounds (toolbar.removeFromLeft (52));
-    toolbar.removeFromLeft (4);
+    dryMonitorButton.setBounds (toolbar.removeFromLeft (44));
+    toolbar.removeFromLeft (2);
 
-    sharedLinkButton.setBounds (toolbar.removeFromLeft (64));
-    toolbar.removeFromLeft (4);
+    mmcSyncButton.setBounds (toolbar.removeFromLeft (50));
+    toolbar.removeFromLeft (3);
 
-    clearButton.setBounds (toolbar.removeFromLeft (46));
+    sharedLinkButton.setBounds (toolbar.removeFromLeft (60));
+    toolbar.removeFromLeft (3);
+
+    clearButton.setBounds (toolbar.removeFromLeft (44));
+    toolbar.removeFromLeft (5);
+
+    helperButton.setBounds (toolbar.removeFromLeft (78));
     toolbar.removeFromLeft (6);
-
-    helperButton.setBounds (toolbar.removeFromLeft (84));
-    toolbar.removeFromLeft (8);
 
     statusLabel.setBounds (toolbar);
 

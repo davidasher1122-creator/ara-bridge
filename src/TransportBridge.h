@@ -49,6 +49,12 @@ namespace ipc
         return f;
     }
 
+    inline juce::File getCustomPluginsFile()
+    {
+        static const juce::File f = getAppSupportDir().getChildFile ("custom_plugins.xml");
+        return f;
+    }
+
     inline juce::File getLogFile()
     {
         auto dir = juce::File::getSpecialLocation (juce::File::userHomeDirectory)
