@@ -73,7 +73,7 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 - **Looping:** Use Logic Pro's native yellow **Cycle Bar (`C`)** for sample-accurate zero-glitch looping across all plugins.
 - **Undo / Redo inside ARA Plugins:** **Melodyne** supports standard **`Cmd + Z` / `Cmd + Shift + Z`** directly when its window is focused. **RePitch** does not bind `Cmd + Z` in its VST3 view — use RePitch's built-in Undo / Redo buttons in its top toolbar instead (pressing `Cmd + Z` in RePitch will trigger Logic's undo).
 - **RePitch + VocAlign 6 Pro in the Same Session:** Both Synchro Arts `.vst3` binaries define 7 identical Objective-C class names (`ColorCell`, `TextFieldDelegate`, `GradientView`, `GradientEditor`, `LocatePanel`, `ProgressPanel`, `ColourMapWindowController`). macOS cannot safely load both Synchro Arts binaries into the same `AUHostingServiceXPC` process at once — bounce/commit one and restart Logic before loading the other. (Melodyne + RePitch or Melodyne + VocAlign work side-by-side without issue.)
-- **Closing `ARA Bridge Helper` Window:** Clicking the red `×` hides Helper in the background so `Shift + W` and MMC transport stay active. Use **`Cmd + Q`** while Helper is focused to quit it completely.
+- **Menu Bar Helper (`ARA Bridge Helper.app`):** Runs quietly in your macOS top-right Menu Bar (`ARA` icon, hidden from your Dock and `Cmd + Tab`). Click the `ARA` menu bar icon anytime to see the live `Shift + W` route, open Settings & Log, or Quit.
 
 ---
 

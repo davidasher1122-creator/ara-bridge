@@ -157,7 +157,7 @@ public:
             "1. Logic Pro -> Settings -> Audio -> Audio File Editor -> External Sample Editor: select 'ARA Bridge Helper.app'\n"
             "   (Shift+W routes to ARA Bridge when its window is open, or automatically forwards to your Fallback Editor below!)\n"
             "2. Logic Pro -> File -> Project Settings -> Synchronization -> MIDI -> enable 'Listen to MMC Input'\n"
-            "   (Closing this window keeps Helper running in the background. Press Cmd+Q to quit.)",
+            "   (Runs quietly in the macOS top Menu Bar. Closing this window hides it; use the 'ARA' Menu Bar icon to reopen or Quit.)",
             juce::dontSendNotification);
         infoLabel.setFont (juce::FontOptions (12.0f));
         infoLabel.setColour (juce::Label::textColourId, juce::Colour (0xffb6c2cf));
@@ -252,13 +252,10 @@ public:
         {
             arabridge::ipc::writeInboxAudioFile (file);
             appendLogLine ("Shift+W -> ARA Bridge: " + file.getFileName());
-            // Hide Helper immediately so Logic Pro stays frontmost and ARA Bridge loads seamlessly
-            juce::Timer::callAfterDelay (30, [] { juce::Process::hide(); });
             return;
         }
 
         // Smart pass-through: no ARA Bridge window is open -> forward straight to Fallback Editor (e.g. iZotope RX)!
-        juce::Process::hide();
         juce::ChildProcess launcher;
         const juce::StringArray cmd {
             "/usr/bin/open",
@@ -280,6 +277,18 @@ public:
             arabridge::ipc::writeInboxAudioFile (file);
         }
     }
+
+    juce::String getRouteSummaryText() const
+    {
+        if (arabridge::ipc::isAnyARABridgeEditorActive())
+            return "Shift+W -> ARA Bridge (Window Open)";
+        if (fallbackEditorApp.exists())
+            return "Shift+W -> " + fallbackEditorApp.getFileNameWithoutExtension();
+        return "Shift+W -> ARA Bridge";
+    }
+
+    void sendTestPlay() { if (server != nullptr) server->sendPlay(); }
+    void sendTestStop() { if (server != nullptr) server->sendStop(); }
 
     void paint (juce::Graphics& g) override
     {
@@ -529,7 +538,7 @@ private:
 class HelperWindow final : public juce::DocumentWindow
 {
 public:
-    HelperWindow()
+    explicit HelperWindow (bool startVisible)
         : DocumentWindow ("ARA Bridge Helper",
                           juce::Colour (0xff161b22),
                           DocumentWindow::minimiseButton | DocumentWindow::closeButton)
@@ -538,20 +547,85 @@ public:
         mainComp = new HelperMainComponent();
         setContentOwned (mainComp, true);
         centreWithSize (getWidth(), getHeight());
+        setVisible (startVisible);
+    }
+
+    void showAndActivate()
+    {
+        juce::Process::makeForegroundProcess();
         setVisible (true);
+        setMinimised (false);
+        toFront (true);
     }
 
     void closeButtonPressed() override
     {
-        // Hide instead of quitting so CoreMIDI MMC transport & Shift+W stay alive!
-        // Use Cmd+Q to quit ARA Bridge Helper completely.
-        juce::Process::hide();
+        // Hide window back to the macOS Menu Bar so MMC transport & Shift+W stay alive!
+        setVisible (false);
     }
 
     HelperMainComponent* getMainComponent() noexcept { return mainComp; }
 
 private:
     HelperMainComponent* mainComp = nullptr;
+};
+
+//==============================================================================
+class HelperMenuBarIcon final : public juce::SystemTrayIconComponent
+{
+public:
+    explicit HelperMenuBarIcon (HelperWindow& winIn)
+        : window (winIn)
+    {
+        // Crisp 2x Retina template icon ("ARA" rounded badge) that adapts to Light & Dark menu bars
+        juce::Image icon (juce::Image::ARGB, 64, 36, true);
+        {
+            juce::Graphics g (icon);
+            g.setColour (juce::Colours::black);
+            g.drawRoundedRectangle (3.0f, 5.0f, 58.0f, 26.0f, 6.0f, 3.0f);
+            g.setFont (juce::FontOptions (19.0f, juce::Font::bold));
+            g.drawText ("ARA", 3, 5, 58, 26, juce::Justification::centred, false);
+        }
+        setIconImage (icon, icon);
+        setIconTooltip ("ARA Bridge Helper (Shift+W & Logic MMC Sync)");
+    }
+
+    void mouseDown (const juce::MouseEvent&) override
+    {
+        juce::PopupMenu menu;
+        if (auto* mc = window.getMainComponent())
+            menu.addItem (1, mc->getRouteSummaryText(), false, false);
+        else
+            menu.addItem (1, "ARA Bridge Helper Active", false, false);
+
+        menu.addSeparator();
+        menu.addItem ("Open Settings & Log...", [this] { window.showAndActivate(); });
+        menu.addItem ("Test MMC Play", [this]
+        {
+            if (auto* mc = window.getMainComponent())
+                mc->sendTestPlay();
+        });
+        menu.addItem ("Test MMC Stop", [this]
+        {
+            if (auto* mc = window.getMainComponent())
+                mc->sendTestStop();
+        });
+        menu.addSeparator();
+        menu.addItem ("Quit ARA Bridge Helper", []
+        {
+            if (auto* app = juce::JUCEApplication::getInstance())
+                app->systemRequestedQuit();
+        });
+
+       #if JUCE_MAC
+        showDropdownMenu (menu);
+       #else
+        menu.showMenuAsync (juce::PopupMenu::Options());
+       #endif
+    }
+
+private:
+    HelperWindow& window;
 };
 
 //==============================================================================
@@ -564,12 +638,22 @@ public:
 
     void initialise (const juce::String& commandLine) override
     {
-        mainWindow = std::make_unique<HelperWindow>();
+        // Only show the Settings window on very first launch (no settings file yet) when not triggered by Shift+W.
+        // On normal launches / Shift+W triggers, run silently in the macOS top Menu Bar!
+        const bool hasFileArg = commandLine.trim().unquoted().isNotEmpty();
+        const bool firstRun = ! arabridge::ipc::getHelperSettingsFile().existsAsFile();
+        mainWindow = std::make_unique<HelperWindow> (! hasFileArg && firstRun);
+        menuBarIcon = std::make_unique<HelperMenuBarIcon> (*mainWindow);
+
+        if (! hasFileArg && firstRun)
+            mainWindow->showAndActivate();
+
         processCommandLineFiles (commandLine);
     }
 
     void shutdown() override
     {
+        menuBarIcon.reset();
         mainWindow.reset();
     }
 
@@ -577,6 +661,13 @@ public:
 
     void anotherInstanceStarted (const juce::String& commandLine) override
     {
+        if (commandLine.trim().unquoted().isEmpty())
+        {
+            // User double-clicked ARA Bridge Helper.app in /Applications -> show Settings window!
+            if (mainWindow != nullptr)
+                mainWindow->showAndActivate();
+            return;
+        }
         processCommandLineFiles (commandLine);
     }
 
@@ -609,6 +700,7 @@ private:
     }
 
     std::unique_ptr<HelperWindow> mainWindow;
+    std::unique_ptr<HelperMenuBarIcon> menuBarIcon;
 };
 
 } // namespace

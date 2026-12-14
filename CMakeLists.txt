@@ -106,6 +106,7 @@ juce_add_gui_app(ARABridgeHelper
     COMPANY_NAME        "ARABridge"
     BUNDLE_ID           "org.arabridge.ARABridgeHelper"
     DOCUMENT_EXTENSIONS wav aif aiff caf flac mp3 m4a
+    PLIST_TO_MERGE      "<plist><dict><key>LSUIElement</key><true/></dict></plist>"
 )
 
 juce_generate_juce_header(ARABridgeHelper)
