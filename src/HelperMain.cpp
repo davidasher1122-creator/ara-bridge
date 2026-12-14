@@ -1,4 +1,5 @@
 #include "TransportBridge.h"
+#include "HelperMenuBar.h"
 #include <JuceHeader.h>
 
 #if JUCE_MAC
@@ -571,64 +572,6 @@ private:
 };
 
 //==============================================================================
-class HelperMenuBarIcon final : public juce::SystemTrayIconComponent
-{
-public:
-    explicit HelperMenuBarIcon (HelperWindow& winIn)
-        : window (winIn)
-    {
-        // Crisp 2x Retina template icon ("ARA" rounded badge) that adapts to Light & Dark menu bars
-        juce::Image icon (juce::Image::ARGB, 64, 36, true);
-        {
-            juce::Graphics g (icon);
-            g.setColour (juce::Colours::black);
-            g.drawRoundedRectangle (3.0f, 5.0f, 58.0f, 26.0f, 6.0f, 3.0f);
-            g.setFont (juce::FontOptions (19.0f, juce::Font::bold));
-            g.drawText ("ARA", 3, 5, 58, 26, juce::Justification::centred, false);
-        }
-        setIconImage (icon, icon);
-        setIconTooltip ("ARA Bridge Helper (Shift+W & Logic MMC Sync)");
-    }
-
-    void mouseDown (const juce::MouseEvent&) override
-    {
-        juce::PopupMenu menu;
-        if (auto* mc = window.getMainComponent())
-            menu.addItem (1, mc->getRouteSummaryText(), false, false);
-        else
-            menu.addItem (1, "ARA Bridge Helper Active", false, false);
-
-        menu.addSeparator();
-        menu.addItem ("Open Settings & Log...", [this] { window.showAndActivate(); });
-        menu.addItem ("Test MMC Play", [this]
-        {
-            if (auto* mc = window.getMainComponent())
-                mc->sendTestPlay();
-        });
-        menu.addItem ("Test MMC Stop", [this]
-        {
-            if (auto* mc = window.getMainComponent())
-                mc->sendTestStop();
-        });
-        menu.addSeparator();
-        menu.addItem ("Quit ARA Bridge Helper", []
-        {
-            if (auto* app = juce::JUCEApplication::getInstance())
-                app->systemRequestedQuit();
-        });
-
-       #if JUCE_MAC
-        showDropdownMenu (menu);
-       #else
-        menu.showMenuAsync (juce::PopupMenu::Options());
-       #endif
-    }
-
-private:
-    HelperWindow& window;
-};
-
-//==============================================================================
 class ARABridgeHelperApplication final : public juce::JUCEApplication
 {
 public:
@@ -643,7 +586,35 @@ public:
         const bool hasFileArg = commandLine.trim().unquoted().isNotEmpty();
         const bool firstRun = ! arabridge::ipc::getHelperSettingsFile().existsAsFile();
         mainWindow = std::make_unique<HelperWindow> (! hasFileArg && firstRun);
-        menuBarIcon = std::make_unique<HelperMenuBarIcon> (*mainWindow);
+
+        arabridge::HelperMenuCallbacks cb;
+        cb.getRouteText = [this]() -> std::string
+        {
+            if (mainWindow != nullptr && mainWindow->getMainComponent() != nullptr)
+                return mainWindow->getMainComponent()->getRouteSummaryText().toStdString();
+            return "ARA Bridge Helper Active";
+        };
+        cb.onOpenSettings = [this]
+        {
+            if (mainWindow != nullptr)
+                mainWindow->showAndActivate();
+        };
+        cb.onTestPlay = [this]
+        {
+            if (mainWindow != nullptr && mainWindow->getMainComponent() != nullptr)
+                mainWindow->getMainComponent()->sendTestPlay();
+        };
+        cb.onTestStop = [this]
+        {
+            if (mainWindow != nullptr && mainWindow->getMainComponent() != nullptr)
+                mainWindow->getMainComponent()->sendTestStop();
+        };
+        cb.onQuit = []
+        {
+            if (auto* app = juce::JUCEApplication::getInstance())
+                app->systemRequestedQuit();
+        };
+        menuBarController = std::make_unique<arabridge::HelperMenuBarController> (std::move (cb));
 
         if (! hasFileArg && firstRun)
             mainWindow->showAndActivate();
@@ -653,7 +624,7 @@ public:
 
     void shutdown() override
     {
-        menuBarIcon.reset();
+        menuBarController.reset();
         mainWindow.reset();
     }
 
@@ -700,7 +671,7 @@ private:
     }
 
     std::unique_ptr<HelperWindow> mainWindow;
-    std::unique_ptr<HelperMenuBarIcon> menuBarIcon;
+    std::unique_ptr<arabridge::HelperMenuBarController> menuBarController;
 };
 
 } // namespace

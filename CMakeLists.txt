@@ -113,8 +113,12 @@ juce_generate_juce_header(ARABridgeHelper)
 
 target_sources(ARABridgeHelper PRIVATE
     src/TransportBridge.h
+    src/HelperMenuBar.h
+    src/HelperMenuBar.mm
     src/HelperMain.cpp
 )
+
+set_source_files_properties(src/HelperMenuBar.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 target_compile_definitions(ARABridgeHelper PRIVATE
     JUCE_WEB_BROWSER=0
