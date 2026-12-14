@@ -1389,9 +1389,9 @@ std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& f
     }
 
     // Optional smart silence trim (0.5s safety pad) while preserving exact DAW timeline alignment!
-    if (trimSilence && clip->sampleRate > 0.0 && numSamples > static_cast<int> (clip->sampleRate * 3.0))
+    if (trimSilence && clip->sampleRate > 0.0 && numSamples > static_cast<int> (clip->sampleRate * 2.0))
     {
-        constexpr float kSilenceThreshold = 1.0e-4f; // -80 dBFS
+        constexpr float kSilenceThreshold = 1.26e-3f; // -58 dBFS (ignores normal mic/preamp room noise; 0.5s pad preserves breaths)
         int firstNonSilent = -1;
         int lastNonSilent = -1;
 
@@ -1442,8 +1442,8 @@ std::shared_ptr<AudioClipData> ARAHostEngine::loadAudioFile (const juce::File& f
             const int sliceLen = sliceEnd - sliceStart;
             const int savedSamples = numSamples - sliceLen;
 
-            // Only trim if it actually removes at least 2.0 seconds of dead silence
-            if (sliceLen > 0 && savedSamples >= static_cast<int> (clip->sampleRate * 2.0))
+            // Only trim if it actually removes at least 1.0 second of dead silence / room floor
+            if (sliceLen > 0 && savedSamples >= static_cast<int> (clip->sampleRate * 1.0))
             {
                 juce::AudioBuffer<float> trimmed (numChannels, sliceLen);
                 for (int ch = 0; ch < numChannels; ++ch)
