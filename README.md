@@ -15,8 +15,7 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 - **Multi-Track Shared ARA Document (`Link` Mode):** Put ARA Bridge on multiple tracks (e.g., **VocAlign 6 Pro Guide + Dub** or **Melodyne multi-track vocal stacks**) — tracks hosting the same plugin automatically share one ARA2 Document Controller, with an **`ARA Select`** bar (`T1`, `T2`, …) to switch Guide/Dub targets cleanly.
 - **Full `.logicx` Persistence:** All pitch edits, timing curves, scales, and multi-track VocAlign alignments save directly inside your `.logicx` project file and restore automatically on reopen.
 - **Universal ARA2 `.vst3` Support:** Auto-discovers installed ARA2 VST3 bundles (zero-`dlopen` until clicked) plus a **`+ VST3`** picker to add any other ARA2-capable `.vst3` (SpectraLayers, Synthesizer V, Auto-Tune Pro, Waves Tune, RipX, etc.).
-- **Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` safety pad) on file load while preserving exact DAW timeline alignment — speeds up analysis on long full-song stems and restores bit-for-bit on `.logicx` reopen.
-- **In-Plugin Keyboard Undo / Redo (`Ctrl + Z` / `Ctrl + Shift + Z`):** Since Logic Pro's top menu bar intercepts `Cmd + Z`, press **`Ctrl + Z`** (Undo) or **`Ctrl + Shift + Z`** (Redo) inside an ARA Bridge window to undo/redo directly inside Melodyne or RePitch without touching Logic's undo history.
+- **Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` safety pad, `-58 dBFS` threshold) on file load while preserving exact DAW timeline alignment — speeds up analysis on long full-song stems and restores bit-for-bit on `.logicx` reopen.
 
 ---
 
@@ -72,7 +71,7 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 
 - **Hearing Note Auditioning When Dragging Pitch Blobs (Stopped):** Logic Pro puts audio tracks to sleep when playback is stopped. Turn **Input Monitoring (`I`) ON** on the vocal track while tuning if you want to hear live pitch-blob auditioning in Melodyne / RePitch when stopped.
 - **Looping:** Use Logic Pro's native yellow **Cycle Bar (`C`)** for sample-accurate zero-glitch looping across all plugins.
-- **Undo / Redo inside ARA Plugins:** Use **`Ctrl + Z`** / **`Ctrl + Shift + Z`** (or each plugin's built-in Undo button). Raw `Cmd + Z` is always intercepted by Logic Pro's menu bar.
+- **Undo / Redo inside ARA Plugins:** **Melodyne** supports standard **`Cmd + Z` / `Cmd + Shift + Z`** directly when its window is focused. **RePitch** does not bind `Cmd + Z` in its VST3 view — use RePitch's built-in Undo / Redo buttons in its top toolbar instead (pressing `Cmd + Z` in RePitch will trigger Logic's undo).
 - **RePitch + VocAlign 6 Pro in the Same Session:** Both Synchro Arts `.vst3` binaries define 7 identical Objective-C class names (`ColorCell`, `TextFieldDelegate`, `GradientView`, `GradientEditor`, `LocatePanel`, `ProgressPanel`, `ColourMapWindowController`). macOS cannot safely load both Synchro Arts binaries into the same `AUHostingServiceXPC` process at once — bounce/commit one and restart Logic before loading the other. (Melodyne + RePitch or Melodyne + VocAlign work side-by-side without issue.)
 - **Closing `ARA Bridge Helper` Window:** Clicking the red `×` hides Helper in the background so `Shift + W` and MMC transport stay active. Use **`Cmd + Q`** while Helper is focused to quit it completely.
 

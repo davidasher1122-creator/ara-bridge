@@ -34,8 +34,6 @@ juce_generate_juce_header(ARABridge)
 
 target_sources(ARABridge PRIVATE
     src/TransportBridge.h
-    src/MacKeyForwarder.h
-    src/MacKeyForwarder.mm
     src/ARAHostEngine.h
     src/ARAHostEngine.cpp
     src/PluginProcessor.h

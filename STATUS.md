@@ -21,6 +21,5 @@ All 4 roadmap stages are complete and verified natively on **Apple Silicon (`arm
 - **Stage 4 — Community Release Polish (`v0.4.0`):**
   - **4.1 Smart `Shift + W` Pass-Through Router:** Routes `Shift + W` to ARA Bridge when any ARA Bridge window is open, or automatically forwards to a user-chosen Fallback Editor (auto-detects **iZotope RX Audio Editor**).
   - **4.2 Universal ARA2 VST3 Support:** 1-level vendor subfolder scanning + `+ VST3` picker saved to `custom_plugins.xml`.
-  - **4.3 Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` pad) while preserving exact timeline offset and saving exact `trimStartSample`/`trimLengthSamples` for bit-exact `.logicx` reloads.
-  - **4.4 Scoped Undo/Redo Key Forwarding (`Ctrl + Z` / `Ctrl + Shift + Z`):** Synthesizes `Cmd + Z` / `Cmd + Shift + Z` straight into the hosted ARA plugin `NSView` without triggering Logic's menu bar undo.
-  - **4.5 Release Packaging & Docs:** Cleaned debug logs, community `README.md`, and `scripts/package_dmg.sh` one-click installer DMG builder.
+  - **4.3 Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` pad, `-58 dBFS` threshold) while preserving exact timeline offset and saving exact `trimStartSample`/`trimLengthSamples` for bit-exact `.logicx` reloads.
+  - **4.4 Release Packaging & Docs:** Cleaned debug logs, community `README.md`, and `scripts/package_dmg.sh` one-click installer DMG builder.
