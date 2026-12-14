@@ -77,22 +77,39 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 
 ---
 
+## Reporting Bugs & Sending Debug Logs
+
+If you run into a crash, overload, or plugin quirk:
+1. Click the **`ARA`** icon in your macOS top-right Menu Bar.
+2. Click **`Export Debug Report...`** — ARA Bridge saves a privacy-scrubbed `ARABridge-Debug-Report-*.txt` file to your Desktop (with macOS/Logic versions, discovered ARA VST3s, recent crash filenames, and the last 150 log lines with your home folder path masked to `~/`) and reveals it in Finder.
+3. Open a GitHub Issue using the **Bug Report** template and drag-and-drop that `.txt` file into the issue.
+
+---
+
 ## Building From Source
 
 ```bash
-# Configure & build (requires Xcode Command Line Tools + CMake 3.22+)
+# 1. Fetch JUCE 8.0.15 (with ARA patch) & Celemony ARA_SDK 2.1.0
+./scripts/setup_deps.sh
+
+# 2. Configure & build (requires Xcode Command Line Tools + CMake 3.22+)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target ARABridge_AU ARABridgeHelper ARASmokeTest -j 8
 
-# Refresh Audio Unit cache and validate
+# 3. Refresh Audio Unit cache and validate
 killall -9 AudioComponentRegistrar 2>/dev/null || true
 auval -v aufx ARBg ARBr
 
-# Run automated ARA2 smoke test across installed ARA2 VST3s
+# 4. Run automated ARA2 smoke test across installed ARA2 VST3s
 ./build/ARASmokeTest_artefacts/Release/ARASmokeTest
 
-# Build distributable macOS DMG
+# 5. Build distributable macOS DMG
 ./scripts/package_dmg.sh
 ```
 
-> Note: `third_party/JUCE` (JUCE 8.0.15) includes a small local patch exported in [patches/juce-8.0.15-ara-vst3.patch](patches/juce-8.0.15-ara-vst3.patch).
+---
+
+## License
+
+ARA Bridge is open-source under the **GNU Affero General Public License v3.0 (AGPLv3)** (matching JUCE 8's open-source license). Celemony's ARA SDK is licensed under Apache 2.0.
+

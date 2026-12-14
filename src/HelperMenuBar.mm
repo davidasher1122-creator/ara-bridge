@@ -16,7 +16,9 @@
     if (self.callbacks != nullptr && self.callbacks->getRouteText)
     {
         const std::string text = self.callbacks->getRouteText();
-        self.routeItem.title = [NSString stringWithUTF8String:text.c_str()];
+        NSString* title = [NSString stringWithUTF8String:text.c_str()];
+        if (title != nil)
+            self.routeItem.title = title;
     }
 }
 
@@ -25,6 +27,13 @@
     (void) sender;
     if (self.callbacks != nullptr && self.callbacks->onOpenSettings)
         self.callbacks->onOpenSettings();
+}
+
+- (void)handleExportDebugReport:(id)sender
+{
+    (void) sender;
+    if (self.callbacks != nullptr && self.callbacks->onExportDebugReport)
+        self.callbacks->onExportDebugReport();
 }
 
 - (void)handleTestPlay:(id)sender
@@ -122,6 +131,13 @@ struct HelperMenuBarController::Impl
             openItem.target = delegate;
             openItem.enabled = YES;
             [menu addItem:openItem];
+
+            NSMenuItem* debugItem = [[NSMenuItem alloc] initWithTitle:@"Export Debug Report..."
+                                                               action:@selector(handleExportDebugReport:)
+                                                        keyEquivalent:@""];
+            debugItem.target = delegate;
+            debugItem.enabled = YES;
+            [menu addItem:debugItem];
 
             NSMenuItem* playItem = [[NSMenuItem alloc] initWithTitle:@"Test MMC Play"
                                                               action:@selector(handleTestPlay:)

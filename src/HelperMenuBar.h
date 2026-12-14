@@ -11,6 +11,7 @@ struct HelperMenuCallbacks
 {
     std::function<std::string()> getRouteText;
     std::function<void()> onOpenSettings;
+    std::function<void()> onExportDebugReport;
     std::function<void()> onTestPlay;
     std::function<void()> onTestStop;
     std::function<void()> onQuit;

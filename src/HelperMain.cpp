@@ -195,9 +195,11 @@ public:
         testPlayBtn.onClick = [this] { if (server) server->sendPlay(); };
         testStopBtn.onClick = [this] { if (server) server->sendStop(); };
         testLocBtn.onClick  = [this] { if (server) server->sendLocate (0.0); };
+        exportDebugBtn.onClick = [this] { exportDebugReport(); };
         addAndMakeVisible (testPlayBtn);
         addAndMakeVisible (testStopBtn);
         addAndMakeVisible (testLocBtn);
+        addAndMakeVisible (exportDebugBtn);
 
         fpsSelector.addItem ("25 fps (Logic Default)", 25);
         fpsSelector.addItem ("24 fps", 24);
@@ -291,6 +293,149 @@ public:
     void sendTestPlay() { if (server != nullptr) server->sendPlay(); }
     void sendTestStop() { if (server != nullptr) server->sendStop(); }
 
+    void exportDebugReport()
+    {
+        const auto homeDir = juce::File::getSpecialLocation (juce::File::userHomeDirectory);
+        const auto homePath = homeDir.getFullPathName();
+        auto scrub = [&] (const juce::String& s)
+        {
+            return s.replace (homePath, "~");
+        };
+
+        juce::StringArray lines;
+        lines.add ("========================================");
+        lines.add ("  ARA Bridge Debug Report (v0.4.0)");
+        lines.add ("========================================");
+        lines.add ("Generated: " + juce::Time::getCurrentTime().toISO8601 (true));
+        lines.add ("OS: " + juce::SystemStats::getOperatingSystemName());
+        lines.add ("CPU: " + juce::SystemStats::getCpuModel()
+                   + " (" + juce::String (juce::SystemStats::getNumCpus()) + " cores)");
+        lines.add ("RAM: " + juce::String (juce::SystemStats::getMemorySizeInMegabytes()) + " MB");
+
+        // Logic Pro version from Info.plist
+        juce::File logicPlist ("/Applications/Logic Pro.app/Contents/Info.plist");
+        if (logicPlist.existsAsFile())
+        {
+            juce::ChildProcess p;
+            if (p.start (juce::StringArray { "/usr/bin/defaults", "read", logicPlist.getFullPathName(), "CFBundleShortVersionString" }))
+            {
+                const auto ver = p.readAllProcessOutput().trim();
+                lines.add ("Logic Pro: " + (ver.isNotEmpty() ? ver : "(unknown)"));
+            }
+        }
+        else
+        {
+            lines.add ("Logic Pro: (not found at /Applications/Logic Pro.app)");
+        }
+
+        // Installed component check
+        const auto auComp = homeDir.getChildFile ("Library/Audio/Plug-Ins/Components/ARA Bridge.component");
+        lines.add ("AU Component: " + juce::String (auComp.exists() ? "INSTALLED" : "MISSING")
+                   + (auComp.exists() ? (" (" + auComp.getLastModificationTime().toISO8601 (true) + ")") : ""));
+        lines.add ("Helper MIDI Ready: " + juce::String (server != nullptr && server->isMidiReady() ? "YES" : "NO"));
+        lines.add ("MMC FPS: " + juce::String (server != nullptr ? server->getFrameRateFps() : 25));
+        lines.add ("Fallback Editor: " + (fallbackEditorApp.exists() ? fallbackEditorApp.getFileName() : "(none)"));
+        lines.add ("Current Route: " + getRouteSummaryText());
+
+        // Installed ARA-like VST3 bundles (filenames only, zero dlopen)
+        lines.add ("");
+        lines.add ("--- Discovered ARA VST3 Bundles ---");
+        const juce::StringArray vstDirs {
+            "/Library/Audio/Plug-Ins/VST3",
+            homeDir.getChildFile ("Library/Audio/Plug-Ins/VST3").getFullPathName()
+        };
+        const juce::StringArray kws {
+            "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
+            "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
+            "vocaloid", "voiceai", " ara", "_ara", "-ara"
+        };
+        for (const auto& dp : vstDirs)
+        {
+            juce::File d (dp);
+            if (! d.isDirectory())
+                continue;
+            for (const auto& entry : juce::RangedDirectoryIterator (d, false, "*", juce::File::findDirectories))
+            {
+                auto checkBundle = [&] (const juce::File& b)
+                {
+                    if (! b.hasFileExtension (".vst3"))
+                        return;
+                    const auto lower = b.getFileName().toLowerCase();
+                    for (const auto& kw : kws)
+                    {
+                        if (lower.contains (kw))
+                        {
+                            lines.add ("  - " + b.getFileName());
+                            break;
+                        }
+                    }
+                };
+                if (entry.getFile().hasFileExtension (".vst3"))
+                    checkBundle (entry.getFile());
+                else
+                    for (const auto& sub : juce::RangedDirectoryIterator (entry.getFile(), false, "*.vst3", juce::File::findDirectories))
+                        checkBundle (sub.getFile());
+            }
+        }
+
+        // Recent DiagnosticReports matching AUHostingService / ARABridge (filenames + timestamps only)
+        lines.add ("");
+        lines.add ("--- Recent Related Crash Reports (~/Library/Logs/DiagnosticReports) ---");
+        const auto diagDir = homeDir.getChildFile ("Library/Logs/DiagnosticReports");
+        int crashCount = 0;
+        if (diagDir.isDirectory())
+        {
+            for (const auto& entry : juce::RangedDirectoryIterator (diagDir, false, "*", juce::File::findFiles))
+            {
+                const auto name = entry.getFile().getFileName();
+                if (name.containsIgnoreCase ("AUHostingService") || name.containsIgnoreCase ("ARABridge"))
+                {
+                    lines.add ("  - " + name + " (" + entry.getFile().getLastModificationTime().toISO8601 (true) + ")");
+                    if (++crashCount >= 10)
+                        break;
+                }
+            }
+        }
+        if (crashCount == 0)
+            lines.add ("  (none)");
+
+        // Last 150 lines of ~/Library/Logs/ARABridge.log (privacy-scrubbed!)
+        lines.add ("");
+        lines.add ("--- ARABridge.log (last 150 lines) ---");
+        const auto logFile = arabridge::ipc::getLogFile();
+        if (logFile.existsAsFile())
+        {
+            juce::StringArray logLines;
+            logFile.readLines (logLines);
+            const int startIdx = std::max (0, logLines.size() - 150);
+            for (int i = startIdx; i < logLines.size(); ++i)
+                lines.add (scrub (logLines[i]));
+        }
+        else
+        {
+            lines.add ("  (no log file yet)");
+        }
+
+        // Helper in-memory session log
+        lines.add ("");
+        lines.add ("--- Helper Session Log ---");
+        lines.add (scrub (logBox.getText().trim()));
+
+        const auto stamp = juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
+        const auto desktop = juce::File::getSpecialLocation (juce::File::userDesktopDirectory);
+        const auto outFile = desktop.getChildFile ("ARABridge-Debug-Report-" + stamp + ".txt");
+
+        if (outFile.replaceWithText (lines.joinIntoString ("\n") + "\n"))
+        {
+            appendLogLine ("Exported Debug Report -> ~/Desktop/" + outFile.getFileName());
+            outFile.revealToUser();
+        }
+        else
+        {
+            appendLogLine ("ERROR: Could not write Debug Report to Desktop");
+        }
+    }
+
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff161b22));
@@ -318,12 +463,14 @@ public:
         area.removeFromTop (8);
 
         auto btnRow = area.removeFromTop (30);
-        testPlayBtn.setBounds (btnRow.removeFromLeft (110));
-        btnRow.removeFromLeft (6);
-        testStopBtn.setBounds (btnRow.removeFromLeft (110));
-        btnRow.removeFromLeft (6);
-        testLocBtn.setBounds (btnRow.removeFromLeft (130));
-        btnRow.removeFromLeft (8);
+        testPlayBtn.setBounds (btnRow.removeFromLeft (96));
+        btnRow.removeFromLeft (5);
+        testStopBtn.setBounds (btnRow.removeFromLeft (96));
+        btnRow.removeFromLeft (5);
+        testLocBtn.setBounds (btnRow.removeFromLeft (112));
+        btnRow.removeFromLeft (5);
+        exportDebugBtn.setBounds (btnRow.removeFromRight (142));
+        btnRow.removeFromRight (6);
         fpsSelector.setBounds (btnRow);
 
         area.removeFromTop (8);
@@ -525,7 +672,8 @@ private:
     juce::Label routeStatusLabel;
     juce::TextButton testPlayBtn { "Test MMC Play" };
     juce::TextButton testStopBtn { "Test MMC Stop" };
-    juce::TextButton testLocBtn  { "Test Locate 0:00" };
+    juce::TextButton testLocBtn  { "Locate 0:00" };
+    juce::TextButton exportDebugBtn { "Export Debug Report" };
     juce::ComboBox fpsSelector;
     juce::TextEditor logBox;
 
@@ -598,6 +746,11 @@ public:
         {
             if (mainWindow != nullptr)
                 mainWindow->showAndActivate();
+        };
+        cb.onExportDebugReport = [this]
+        {
+            if (mainWindow != nullptr && mainWindow->getMainComponent() != nullptr)
+                mainWindow->getMainComponent()->exportDebugReport();
         };
         cb.onTestPlay = [this]
         {
