@@ -329,6 +329,7 @@ private:
     std::atomic<bool> mmcSyncEnabled { true };
     std::atomic<bool> helperAliveCached { false };
     std::atomic<bool> allowIdleMessageThreadPump { false };
+    std::atomic<bool> preserveLiveInputForARA { false };
     std::atomic<int64_t> lastPlayStartMs { 0 };
     std::atomic<int64_t> lastStopMs { 0 };
     juce::int64 lastHeartbeatCheckMs = 0;

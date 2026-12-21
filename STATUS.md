@@ -1,4 +1,4 @@
-# ARA Bridge — Project Status (`v0.4.0`)
+# ARA Bridge — Project Status (`v0.4.1`)
 
 All 4 roadmap stages are complete and verified natively on **Apple Silicon (`arm64`)** with **Logic Pro 13.0.1** (no Rosetta).
 
@@ -22,4 +22,9 @@ All 4 roadmap stages are complete and verified natively on **Apple Silicon (`arm
   - **4.1 Smart `Shift + W` Pass-Through Router:** Routes `Shift + W` to ARA Bridge when any ARA Bridge window is open, or automatically forwards to a user-chosen Fallback Editor (auto-detects **iZotope RX Audio Editor**).
   - **4.2 Universal ARA2 VST3 Support:** 1-level vendor subfolder scanning + `+ VST3` picker saved to `custom_plugins.xml`.
   - **4.3 Optional Smart Silence Trim (`Trim`):** Trims leading/trailing silence (`0.5s` pad, `-58 dBFS` threshold) while preserving exact timeline offset and saving exact `trimStartSample`/`trimLengthSamples` for bit-exact `.logicx` reloads.
-  - **4.4 Release Packaging & Docs:** Cleaned debug logs, community `README.md`, and `scripts/package_dmg.sh` one-click installer DMG builder.
+  - **4.4 Release Packaging & Docs:** Menu bar helper (`LSUIElement`), `Export Debug Report...`, GitHub issue templates, community `README.md`, and `scripts/package_dmg.sh` one-click installer DMG builder.
+  - **4.5 iZotope Nectar 5 Moments Support (`v0.4.1`):**
+  - Built-in auto-discovery (`Nectar 5 Moments.vst3` → **`Moments`** toolbar button).
+  - Automatic Apple M5 / Metal 4 `ggml-metal` tensor workaround (`GGML_METAL_TENSOR_DISABLE=1`) so Whisper speech transcription works on M5 GPUs in ~2–3s (fixing `"No speech found"`).
+  - Preserves Logic's live track audio buffer for Moments' Logic-mode host-input passthrough renderer (with centered Mono → Stereo support for stereo Reverb/Delay/Doubler throws).
+  - Verified live in Logic Pro 13.0.1 (`arm64`) with full transcription, word effects, MMC sync, and `.logicx` persistence.

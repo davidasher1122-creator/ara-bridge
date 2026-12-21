@@ -25,6 +25,7 @@ namespace
         if (name.containsIgnoreCase ("Melodyne"))   return "Melodyne";
         if (name.containsIgnoreCase ("RePitch"))    return "RePitch";
         if (name.containsIgnoreCase ("VocAlign"))   return "VocAlign 6";
+        if (name.containsIgnoreCase ("Moments"))    return "Moments";
         if (name.containsIgnoreCase ("ACE Bridge")) return "ACE ARA";
         return name.substring (0, 14);
     }

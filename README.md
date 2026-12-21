@@ -1,6 +1,6 @@
 # ARA Bridge (Native Apple Silicon ARA2 for Logic Pro)
 
-Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch**, **VocAlign 6 Pro**, and any other ARA2 `.vst3` plugin — directly inside **Logic Pro** without Rosetta, without exporting stems to another DAW, and with full `.logicx` project save/reopen persistence.
+Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch**, **VocAlign 6 Pro**, **iZotope Nectar 5 Moments**, and any other ARA2 `.vst3` plugin — directly inside **Logic Pro** without Rosetta, without exporting stems to another DAW, and with full `.logicx` project save/reopen persistence.
 
 ---
 
@@ -23,7 +23,7 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 
 - **Apple Silicon Mac (`arm64`)**, macOS 13+
 - **Logic Pro** running natively on Apple Silicon (no Rosetta required)
-- The **VST3** version of your ARA2 plugin installed in `/Library/Audio/Plug-Ins/VST3/` (e.g., `Melodyne.vst3`, `RePitch.vst3`, `VocAlign6Pro.vst3`)
+- The **VST3** version of your ARA2 plugin installed in `/Library/Audio/Plug-Ins/VST3/` (e.g., `Melodyne.vst3`, `RePitch.vst3`, `VocAlign6Pro.vst3`, `Nectar 5 Moments.vst3`)
 
 ---
 
@@ -48,12 +48,12 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 
 ## Daily Workflow
 
-### Single-Track Vocal Tuning (Melodyne / RePitch)
-1. Insert **Audio Units → ARABridge → ARA Bridge** on your vocal track.
-2. Click **Melodyne** or **RePitch** in the ARA Bridge toolbar.
+### Single-Track Vocal Tuning & Word FX (Melodyne / RePitch / Nectar 5 Moments)
+1. Insert **Audio Units → ARABridge → ARA Bridge** on your vocal track. *(Tip: for **Nectar 5 Moments** on a mono vocal track, use **Mono → Stereo** if you want stereo Reverb, Delay, or Doubler throws!)*
+2. Click **Melodyne**, **RePitch**, or **Moments** in the ARA Bridge toolbar.
 3. Click the vocal region in Logic Pro and press **`Shift + W`** — it loads instantly.
 4. Click anywhere on the plugin's timeline or press **Spacebar** to audition in sync with your full Logic mix.
-5. Press **`Cmd + S`** in Logic Pro as usual — all ARA edits are stored inside your `.logicx` project.
+5. Press **`Cmd + S`** in Logic Pro as usual — all ARA edits and transcriptions are stored inside your `.logicx` project.
 
 ### Multi-Track Alignment (VocAlign 6 Pro Guide + Dub)
 1. Insert **ARA Bridge** on your **Lead Vocal (Guide)** track and click **VocAlign 6** (leave **Link** ON).
@@ -73,6 +73,7 @@ Run native Apple Silicon (`arm64`) **ARA2** plugins — **Melodyne**, **RePitch*
 - **Looping:** Use Logic Pro's native yellow **Cycle Bar (`C`)** for sample-accurate zero-glitch looping across all plugins.
 - **Undo / Redo inside ARA Plugins:** **Melodyne** supports standard **`Cmd + Z` / `Cmd + Shift + Z`** directly when its window is focused. **RePitch** does not bind `Cmd + Z` in its VST3 view — use RePitch's built-in Undo / Redo buttons in its top toolbar instead (pressing `Cmd + Z` in RePitch will trigger Logic's undo).
 - **RePitch + VocAlign 6 Pro in the Same Session:** Both Synchro Arts `.vst3` binaries define 7 identical Objective-C class names (`ColorCell`, `TextFieldDelegate`, `GradientView`, `GradientEditor`, `LocatePanel`, `ProgressPanel`, `ColourMapWindowController`). macOS cannot safely load both Synchro Arts binaries into the same `AUHostingServiceXPC` process at once — bounce/commit one and restart Logic before loading the other. (Melodyne + RePitch or Melodyne + VocAlign work side-by-side without issue.)
+- **iZotope Nectar 5 Moments (including Apple M5 Fix):** Auto-discovered as **`Moments`** in the toolbar. ARA Bridge automatically preserves Logic's live track audio buffer for Moments' Logic-mode passthrough renderer (including centered Mono → Stereo support) and works around Nectar 5 Moments' Apple M5 / Metal 4 `ggml-metal` tensor bug (`GGML_METAL_TENSOR_DISABLE=1`) so speech transcription runs cleanly on Apple Silicon GPUs in ~2–3 seconds.
 - **Menu Bar Helper (`ARA Bridge Helper.app`):** Runs quietly in your macOS top-right Menu Bar (`ARA` icon, hidden from your Dock and `Cmd + Tab`). Click the `ARA` menu bar icon anytime to see the live `Shift + W` route, open Settings & Log, or Quit.
 
 ---

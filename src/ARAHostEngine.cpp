@@ -2,6 +2,7 @@
 #include "TransportBridge.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 
@@ -1138,7 +1139,7 @@ juce::Array<ARABundleCandidate> ARAHostEngine::discoverKnownARABundles()
     const juce::StringArray knownKeywords {
         "melodyne", "repitch", "vocalign", "synchro", "auto-tune", "autotune",
         "spectralayers", "synthesizer v", "dreamtonics", "ripx", "acoustica", "waves tune",
-        "vocaloid", "voiceai", " ara", "_ara", "-ara"
+        "vocaloid", "voiceai", "nectar 5 moments", " ara", "_ara", "-ara"
     };
 
     auto tryAddBundle = [&] (const juce::File& bundle, bool requireKeyword)
@@ -1248,6 +1249,13 @@ void ARAHostEngine::addCustomARABundle (const juce::File& vst3Bundle)
 
 juce::Array<juce::PluginDescription> ARAHostEngine::scanVST3Bundle (const juce::File& vst3Bundle)
 {
+   #if JUCE_MAC
+    // Workaround for Apple M5 (MTLGPUFamilyApple10 / Metal 4) ggml-metal tensor bug
+    // in whisper.cpp-based ARA plugins (e.g. iZotope Nectar 5 Moments): keeps full Metal GPU
+    // acceleration while avoiding broken Metal 4 tensor kernels that cause "No speech found".
+    setenv ("GGML_METAL_TENSOR_DISABLE", "1", 0);
+   #endif
+
     juce::Array<juce::PluginDescription> results;
     if (! vst3Bundle.exists())
         return results;
@@ -1498,6 +1506,10 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
                                 int numOutputChannels,
                                 juce::String& errorMessage)
 {
+   #if JUCE_MAC
+    setenv ("GGML_METAL_TENSOR_DISABLE", "1", 0);
+   #endif
+
     unloadPlugin();
 
     // Instantiate VST3 plugin OUTSIDE audioProcessLock so Logic's audio thread never stalls ("Disk Too Slow")!
@@ -1650,6 +1662,11 @@ bool ARAHostEngine::loadPlugin (const juce::PluginDescription& description,
     // RePitch uses a low-priority background keep-alive thread while Logic's track is asleep (>350ms)
     // so RePitch finishes its ~225ms post-edit sync off the UI & real-time audio threads!
     allowIdleMessageThreadPump.store (description.name.containsIgnoreCase ("Melodyne"));
+    // iZotope Nectar 5 Moments detects Logic Pro inside AUHostingServiceXPC_arrow and switches
+    // its PlaybackRenderer to host-input-passthrough mode (mixing Moments FX on top of the live
+    // DAW track audio instead of reading dry audio from ARAAudioReader). Preserve the incoming
+    // track buffer for Moments (in non-Logic hosts, Moments overwrites the buffer cleanly).
+    preserveLiveInputForARA.store (description.name.containsIgnoreCase ("Moments"));
     araBound.store (true);
     statusText = "ARA2 Active: " + description.name;
 
@@ -2603,11 +2620,17 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
     if (innerChannels <= 0 || numSamples <= 0)
         return false;
 
-    // Clear input before ARA playback rendering so we only hear the tuned ARA output (no dry double-bleed)
+    // Clear input for replacement ARA plugins (Melodyne/RePitch/VocAlign) so there is no dry
+    // double-bleed. Preserve live track input for overlay ARA plugins like Nectar 5 Moments,
+    // which intentionally mix FX onto Logic Pro's live input buffer when running under Logic.
+    const bool keepLiveInput = preserveLiveInputForARA.load();
     const auto tStart = juce::Time::getHighResolutionTicks();
     if (hostChannels == innerChannels)
     {
-        buffer.clear();
+        if (! keepLiveInput)
+            buffer.clear();
+        else if (prepareParams.numInputs == 1 && hostChannels == 2)
+            buffer.copyFrom (1, 0, buffer, 0, 0, numSamples);
         innerPlugin->processBlock (buffer, midiMessages);
     }
     else
@@ -2617,7 +2640,18 @@ bool ARAHostEngine::processBlock (juce::AudioBuffer<float>& buffer,
             return false;
 
         juce::AudioBuffer<float> adaptedView (channelAdaptBuffer.getArrayOfWritePointers(), innerChannels, numSamples);
-        adaptedView.clear();
+        if (keepLiveInput)
+        {
+            for (int ch = 0; ch < innerChannels; ++ch)
+            {
+                const int srcCh = std::min (ch, hostChannels - 1);
+                adaptedView.copyFrom (ch, 0, buffer, srcCh, 0, numSamples);
+            }
+        }
+        else
+        {
+            adaptedView.clear();
+        }
         innerPlugin->processBlock (adaptedView, midiMessages);
 
         for (int ch = 0; ch < hostChannels; ++ch)
